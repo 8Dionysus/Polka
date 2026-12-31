@@ -1,0 +1,16 @@
+[Unit]
+Description=Tailscale для Полки
+
+[Service]
+UMask=0077
+RuntimeDirectory=tailscale-polka
+RuntimeDirectoryMode=0700
+StateDirectory=tailscale-polka
+StateDirectoryMode=0700
+ExecStart=%h/.local/lib/tailscale-polka/tailscaled --tun=userspace-networking --state=%S/tailscale-polka/tailscaled.state --socket=%t/tailscale-polka/tailscaled.sock --no-logs-no-support
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

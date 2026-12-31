@@ -1,0 +1,16 @@
+[Unit]
+Description=Порт Полки в личной сети Tailscale
+After=tailscale-polka.service
+Wants=tailscale-polka.service
+PartOf=tailscale-polka.service
+
+[Service]
+UMask=0077
+ExecStart=%h/.local/bin/polka-serve
+ExecStopPost=/usr/bin/rm -f %t/tailscale-polka/ip
+NoNewPrivileges=yes
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

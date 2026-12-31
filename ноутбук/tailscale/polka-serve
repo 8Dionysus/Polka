@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+ts="$HOME/.local/bin/tailscale-polka"
+"$ts" wait
+port=$(python3 -c 'import tomllib,sys; print(int(tomllib.load(open(sys.argv[1], "rb"))["port"]))' "${XDG_CONFIG_HOME:-$HOME/.config}/polka/polka.toml")
+"$ts" ip -4 > "$XDG_RUNTIME_DIR/tailscale-polka/ip"
+exec "$ts" serve --tcp="$port" "tcp://127.0.0.1:$port"

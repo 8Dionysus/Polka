@@ -1,0 +1,199 @@
+package work.maister.polka
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.edit
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Папка на экране. Живёт, пока открыта выше или ниже по пути, и помнит, где вы остановились. */
+class Shelf(val addr: String, val name: String) {
+    var entries by mutableStateOf<List<Entry>?>(null)
+    var free by mutableStateOf(0L)
+    var error by mutableStateOf<String?>(null)
+    /** Что появилось, пока папка была на экране: такие строки на миг подсвечиваются. */
+    val fresh = mutableStateMapOf<String, Unit>()
+    val scroll = LazyGridState()
+    /** Высота, на которой палец открыл папку: оттуда она и раскрывается. */
+    var origin = .5f
+}
+
+class Note(val text: String, val action: String? = null, val act: (() -> Unit)? = null)
+
+class Browser(app: Application) : AndroidViewModel(app) {
+    var viewing by mutableStateOf<Viewing?>(null)
+    var reading by mutableStateOf<Item?>(null)
+    private val prefs = app.getSharedPreferences("view", Context.MODE_PRIVATE)
+    var host by mutableStateOf("Ноутбук"); private set
+    val path = mutableStateListOf<Shelf>()
+    val here get() = path.lastOrNull()
+    var home by mutableStateOf<List<Place>>(emptyList()); private set
+    /** Поиск с главного экрана идёт по всему ноутбуку. */
+    val everywhere = Shelf("", "Весь ноутбук")
+    private var hiddenThere by mutableStateOf(false)
+    private var hiddenHere by mutableStateOf(if (prefs.contains("hidden")) prefs.getBoolean("hidden", false) else null)
+    /** Пока на телефоне не решили иначе, скрытое показано так же, как в «Файлах» на ноутбуке. */
+    val hidden get() = hiddenHere ?: hiddenThere
+    fun toggleHidden() { hiddenHere = !hidden; prefs.edit { putBoolean("hidden", hiddenHere!!) } }
+    var sort by mutableStateOf(Sort.entries[prefs.getInt("sort", 0)]); private set
+    val chosen = mutableStateMapOf<String, Entry>()
+    var note by mutableStateOf<Note?>(null)
+    /** Файлы, которые ждут, в какую папку их положить: с телефона (uri) или на ноутбуке (адреса). */
+    var incoming by mutableStateOf<List<Uri>>(emptyList())
+    var carrying by mutableStateOf<Map<String, Entry>>(emptyMap())
+    var query by mutableStateOf<String?>(null); private set
+    var hits by mutableStateOf<List<Entry>?>(null); private set
+    private var searchJob: Job? = null
+    private val ahead = object : LinkedHashMap<String, Listing>(64, .75f, true) { override fun removeEldestEntry(e: Map.Entry<String, Listing>) = size > 200 }
+
+    fun tell(text: String, action: String? = null, act: (() -> Unit)? = null) { note = Note(text, action, act) }
+    private fun attempt(f: suspend () -> Unit) = viewModelScope.launch {
+        try { f() } catch (e: CancellationException) { throw e } catch (e: Exception) { tell(human(e)) }
+    }
+    private fun human(e: Throwable) = if (e is Refused) e.message!! else "Ноутбук не отвечает"
+
+    suspend fun begin() {
+        if (home.isEmpty()) Link.Memory.roots()?.let(::accept)
+        while (true) try { val r = Link.roots(); accept(r); withContext(Dispatchers.IO) { Link.Memory.roots(r) }; return }
+        catch (e: CancellationException) { throw e } catch (e: Exception) { delay(2000) }
+    }
+    private fun accept(r: Roots) {
+        host = r.host; hiddenThere = r.hidden
+        home = r.places.ifEmpty { r.roots.map { Place(it.name, it.id) } }
+    }
+
+    fun open(addr: String, name: String, origin: Float = .5f) {
+        if (here?.addr == addr) return
+        path += Shelf(addr, name).also { s -> s.origin = origin; (ahead[addr] ?: Link.Memory.load(addr))?.let { show(s, it) } }
+        closeSearch()
+    }
+    /** Открыть место целиком, со всеми папками над ним: например, найденное поиском. */
+    fun jump(addr: String) {
+        val from = home.filter { addr == it.addr || addr.startsWith(it.addr + "/") }.maxByOrNull { it.addr.length } ?: return
+        path.clear(); open(from.addr, from.name)
+        var at = from.addr
+        addr.removePrefix(from.addr).split('/').filter { it.isNotEmpty() }.forEach { at += "/$it"; open(at, it) }
+    }
+    val canUp get() = path.isNotEmpty()
+    fun up() { if (canUp) path.removeAt(path.lastIndex) }
+    fun upTo(s: Shelf) { while (path.last() !== s) path.removeAt(path.lastIndex) }
+
+    private fun show(s: Shelf, l: Listing) {
+        val old = s.entries
+        s.entries = l.entries.arranged(sort); s.free = l.free; s.error = null
+        if (old != null) {
+            val had = old.mapTo(HashSet()) { it.name }
+            l.entries.filter { it.name !in had }.takeIf { it.size <= 12 }?.forEach { e ->
+                s.fresh[e.name] = Unit
+                viewModelScope.launch { delay(2200); s.fresh.remove(e.name) }
+            }
+            val now = l.entries.mapTo(HashSet()) { s.addr + "/" + it.name }
+            chosen.keys.filter { it.startsWith(s.addr + "/") && it !in now }.forEach(chosen::remove)
+        }
+    }
+
+    /** Пока папка на экране, ноутбук сам говорит об изменениях; опросов по таймеру нет. */
+    suspend fun live(s: Shelf) {
+        var pause = 300L
+        while (true) try {
+            Link.watch(s.addr).collectLatest {
+                val l = Link.list(s.addr)
+                show(s, l); pause = 300
+                withContext(Dispatchers.IO) { Link.Memory.save(s.addr, l) }
+                ahead[s.addr] = l
+                // Соседние папки подгружаем заранее: вход в них тогда без ожидания.
+                if (!Link.metered && !Link.viaVpn.value)
+                    l.entries.asSequence().filter { it.isFolder && "${s.addr}/${it.name}" !in ahead }.take(16).toList().forEach { peek("${s.addr}/${it.name}") }
+            }
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            if (e is Refused) { s.error = e.message; s.entries = null; if (e.code == 404 && canUp && here === s) { up(); tell("Этой папки больше нет"); return } }
+            else if (s.entries == null && !Link.online.value) s.error = "Ноутбук не отвечает"
+            delay(pause); pause = (pause * 2).coerceAtMost(5000)
+        }
+    }
+    /** Палец только коснулся папки, а список уже едет. */
+    fun peek(addr: String) { if (addr !in ahead) viewModelScope.launch { runCatching { ahead[addr] = Link.list(addr) } } }
+
+    fun arrange(s: Sort) { sort = s; prefs.edit { putInt("sort", s.ordinal) }; path.forEach { p -> p.entries = p.entries?.arranged(s) } }
+    var tiled = mutableStateMapOf<String, Boolean>()
+    fun tiles(s: Shelf): Boolean = tiled[s.addr] ?: run {
+        if (prefs.contains("g:${s.addr}")) prefs.getBoolean("g:${s.addr}", false)
+        else s.entries?.let { l -> l.size > 3 && l.count { it.kind == Kind.IMAGE || it.kind == Kind.VIDEO } * 10 >= l.size * 6 } ?: false
+    }
+    fun toggleTiles(s: Shelf) { val v = !tiles(s); tiled[s.addr] = v; prefs.edit { putBoolean("g:${s.addr}", v) } }
+
+    fun startSearch() { query = ""; hits = null }
+    fun closeSearch() { searchJob?.cancel(); query = null; hits = null }
+    fun search(q: String) {
+        query = q; searchJob?.cancel()
+        if (q.isBlank()) { hits = null; return }
+        val root = here?.addr ?: ""
+        searchJob = viewModelScope.launch {
+            delay(60)
+            try { hits = Link.find(root, q).entries } catch (e: CancellationException) { throw e } catch (e: IOException) { tell(human(e)) }
+        }
+    }
+
+    fun toggle(addr: String, e: Entry) { if (chosen.remove(addr) == null) chosen[addr] = e }
+    fun mkdir(name: String) { val s = here ?: return; attempt { Link.op("mkdir", s.addr, name.trim()) } }
+    fun rename(addr: String, e: Entry, name: String) = attempt {
+        Link.op("rename", addr, name.trim()); chosen.clear()
+        val up = addr.substringBeforeLast('/')
+        tell("Переименовано", "Вернуть") { attempt { Link.op("rename", "$up/${name.trim()}", e.name) } }
+    }
+    private suspend fun haul(op: String, addr: String, to: String, title: String): String {
+        var id: Long? = null
+        try { return Link.haul(op, addr, to) { d, t -> id = Transfers.within(id, title, d, t) } } finally { id?.let(Transfers::gone) }
+    }
+    fun trash(what: Map<String, Entry>) = attempt {
+        val gone = ArrayList<Pair<String, String>>()
+        try { for (a in what.keys.toList()) gone += a to haul("trash", a, "", "В корзину: ${what[a]!!.name}") } finally {
+            chosen.clear()
+            hits = hits?.filterNot { h -> gone.any { it.first == "${h.parent}/${h.name}" } }
+            if (gone.isNotEmpty()) {
+                val text = if (gone.size == 1) "«${what[gone[0].first]!!.name}» в корзине" else "${plural(gone.size, "вещь", "вещи", "вещей")} в корзине"
+                tell(text, "Вернуть") { attempt { gone.forEach { (a, slot) -> haul("restore", a, slot, "Возвращаю ${a.substringAfterLast('/')}") } } }
+            }
+        }
+    }
+    fun carry() { carrying = chosen.toMap(); chosen.clear() }
+    /** `keep` — оставить исходник на месте, то есть скопировать. */
+    fun dropHere(keep: Boolean = false) {
+        val s = here ?: return
+        if (incoming.isNotEmpty()) { Transfers.upload(getApplication(), incoming, s.addr); incoming = emptyList(); return }
+        val load = carrying; carrying = emptyMap()
+        attempt {
+            val moved = ArrayList<Pair<String, String>>()
+            try {
+                load.forEach { (a, e) ->
+                    if (keep) moved += a to haul("copy", a, s.addr, "Копирую ${e.name}")
+                    else if (a.substringBeforeLast('/') != s.addr) moved += a to haul("move", a, s.addr, "Переношу ${e.name}")
+                }
+            } finally {
+                if (moved.isNotEmpty() && keep) tell("Скопировано: ${moved.size}", "Убрать копию") { attempt { moved.forEach { (_, n) -> haul("trash", "${s.addr}/$n", "", n) } } }
+                else if (moved.isNotEmpty()) tell("Перенесено: ${moved.size}", "Вернуть") {
+                    attempt { moved.forEach { (a, n) ->
+                        val up = a.substringBeforeLast('/'); val was = a.substringAfterLast('/')
+                        val back = haul("move", "${s.addr}/$n", up, "Возвращаю $was")
+                        if (back != was) Link.op("rename", "$up/$back", was)
+                    } }
+                }
+            }
+        }
+    }
+}

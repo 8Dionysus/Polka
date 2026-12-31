@@ -1,0 +1,15 @@
+/.мастерская/
+/телефон/.gradle/
+/телефон/.kotlin/
+/телефон/build/
+/телефон/local.properties
+/ноутбук/target/
+*.apk
+*.p12
+*.jks
+*.keystore
+*.pem
+*.key
+*.env
+*.log
+ключ/
