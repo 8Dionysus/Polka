@@ -1,6 +1,7 @@
 package work.maister.polka
 
 import android.net.Uri
+import org.json.JSONObject
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -33,6 +34,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.*
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -95,6 +97,10 @@ fun Screen(b: Browser) {
     val network by Link.network.collectAsStateWithLifecycle()
     LaunchedEffect(here, network) { life.repeatOnLifecycle(Lifecycle.State.STARTED) { if (here != null) b.live(here) else b.begin() } }
     var scanning by remember { mutableStateOf(false) }
+    val metricPrefs=remember{c.getSharedPreferences("metrics",android.content.Context.MODE_PRIVATE)}
+    var liveMetrics by remember{mutableStateOf(metricPrefs.getBoolean("live",true))}
+    var metricsOpen by remember{mutableStateOf(false)}
+    val hostMetrics=rememberHostMetrics((liveMetrics || metricsOpen) && viewing==null && reading==null && !scanning)
 
     fun open(i: Item, among: List<Item>, origin: Float) {
         fun show(kinds: Set<Int>) { val l = among.filter { it.e.kind in kinds }; viewing = Viewing(l, l.indexOfFirst { it.addr == i.addr }.coerceAtLeast(0)) }
@@ -126,7 +132,7 @@ fun Screen(b: Browser) {
                     if (deeper) (fadeIn(tween(160)) + scaleIn(move, .88f, o)) togetherWith (fadeOut(tween(110)) + scaleOut(move, 1.06f, o))
                     else (fadeIn(tween(170)) + scaleIn(move, 1.06f, o)) togetherWith (fadeOut(tween(130)) + scaleOut(move, .88f, o))
                 },
-            ) { p -> if (p.shelf != null) Folder(b, p.shelf, ::open) else Crossfade(b.here == null && b.hits != null, label = "home") { if (it) Folder(b, b.everywhere, ::open) else Home(b) { scanning = true } } }
+            ) { p -> if (p.shelf != null) Folder(b, p.shelf, ::open) else Crossfade(b.here == null && b.hits != null, label = "home") { if (it) Folder(b, b.everywhere, ::open) else Home(b,hostMetrics,liveMetrics) { metricsOpen=true } } }
 
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .drawBehind { drawRect(Brush.verticalGradient(0f to Color.Transparent, .45f to t.ground.copy(.94f), 1f to t.ground)) }
@@ -134,7 +140,7 @@ fun Screen(b: Browser) {
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Moving()
                 NoteBar(b)
-                Bottom(b, here, { making = true }, { naming = it }, { previews = true })
+                Bottom(b, here, { making = true }, { naming = it }, { previews = true }, hostMetrics, liveMetrics, { metricsOpen=true }, { scanning=true })
             }
 
             AnimatedVisibility(scanning, enter = fadeIn() + scaleIn(spring(.9f, 420f), .92f, TransformOrigin(.9f, .1f)), exit = fadeOut() + scaleOut(targetScale = .92f, transformOrigin = TransformOrigin(.9f, .1f))) { Scanner { scanning = false; b.path.clear() } }
@@ -145,6 +151,7 @@ fun Screen(b: Browser) {
     BackHandler((b.incoming.isNotEmpty() || b.carrying.isNotEmpty()) && !b.canUp) { b.incoming = emptyList(); b.carrying = emptyMap() }
     BackHandler(b.query != null) { b.closeSearch() }
     BackHandler(b.chosen.isNotEmpty()) { b.chosen.clear() }
+    if(metricsOpen) MetricsDialog(hostMetrics,liveMetrics,{liveMetrics=it;metricPrefs.edit().putBoolean("live",it).apply()},{metricsOpen=false})
     if (making) NameDialog("Новая папка", "", "Создать", { making = false }) { b.mkdir(it) }
     naming?.let { i -> NameDialog("Новое имя", i.e.name, "Переименовать", { naming = null }) { b.rename(i.addr, i.e, it) } }
 }
@@ -156,7 +163,7 @@ private fun look(role: Int): Pair<ImageVector, Int> = when (role) {
 
 /** Начало: главные папки, закладки и диски в том же порядке, что в «Файлах» на ноутбуке. */
 @Composable
-private fun Home(b: Browser, scan: () -> Unit) {
+private fun Home(b: Browser, hostMetrics:State<JSONObject?>, liveMetrics:Boolean, metrics:()->Unit) {
     val t = LocalTones.current
     val online by Link.online.collectAsStateWithLifecycle()
     val vpn by Link.viaVpn.collectAsStateWithLifecycle()
@@ -174,13 +181,12 @@ private fun Home(b: Browser, scan: () -> Unit) {
         val whole: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
         item("head", whole) { Row(Modifier.padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(b.host, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.SemiBold)
+                Text(b.host, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
                 Text(if (!online) "Не отвечает" else if (vpn) "Через Tailscale" else "На связи", Modifier.padding(top = 3.dp), color = if (online) t.soft else t.bad, fontSize = 14.sp)
             }
-            Box(Modifier.offset(x = 12.dp)) { Press(Icons.scan, "Сканировать код ноутбука", t.soft, scan) }
+            HostVitals(hostMetrics,liveMetrics,Modifier.weight(1.1f),metrics)
         } }
         item("phone-share", whole) { PhoneSharing() }
-        item("metrics", whole) { MetricsButton() }
         items(main, { "m" + it.addr }) { p ->
             val (icon, kind) = look(p.role)
             Column(Modifier.animateItem().padding(bottom = 10.dp).fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(t.card).opens(p).padding(16.dp, 14.dp)) {
@@ -342,19 +348,19 @@ fun Badge(e: Entry, addr: String, dp: Int, m: Modifier = Modifier.size(dp.dp)) {
 private enum class Mode { Plain, Search, Chosen, Carry }
 
 @Composable
-private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit, previews: () -> Unit) {
+private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit, previews: () -> Unit, hostMetrics:State<JSONObject?>, liveMetrics:Boolean, metrics:()->Unit, scan:()->Unit) {
     val t = LocalTones.current
     val c = LocalContext.current
+    val keyboard = LocalSoftwareKeyboardController.current
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { l: List<Uri> -> if (l.isNotEmpty() && s != null) Transfers.upload(c, l, s.addr) }
     val mode = when { b.chosen.isNotEmpty() -> Mode.Chosen; b.incoming.isNotEmpty() || b.carrying.isNotEmpty() -> Mode.Carry; b.query != null -> Mode.Search; else -> Mode.Plain }
     AnimatedContent(mode, Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(t.raised), label = "bottom",
         transitionSpec = { (fadeIn(tween(150)) + slideInVertically(spring(.85f, 600f)) { it / 3 }) togetherWith fadeOut(tween(90)) using SizeTransform(false) }) { m ->
         when (m) {
             Mode.Plain -> Row(Modifier.height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).fillMaxHeight().clip(CircleShape).clickable { b.startSearch() }.padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.search, null, Modifier.size(22.dp), tint = t.soft); Spacer(Modifier.width(12.dp)); Text(if (s == null) "Найти на ноутбуке" else "Найти здесь", color = t.soft, fontSize = 16.sp)
-                }
-                if (s == null) return@Row
+                Press(Icons.search, if(s==null) "Найти на ноутбуке" else "Найти здесь",t.soft){ b.startSearch() }
+                MetricsChip(hostMetrics,liveMetrics,Modifier.weight(1f),metrics)
+                if (s == null) { Press(Icons.scan,"Сканировать код ноутбука",t.soft,scan); return@Row }
                 Box {
                     var on by remember { mutableStateOf(false) }
                     Press(Icons.sort, "Порядок") { on = true }
@@ -384,6 +390,7 @@ private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit
                     if (b.query.isNullOrEmpty()) Text("Имя или его часть", color = t.soft, fontSize = 16.sp)
                     BasicTextField(b.query ?: "", b::search, Modifier.fillMaxWidth().focusRequester(focus), textStyle = TextStyle(t.ink, 16.sp), singleLine = true, cursorBrush = SolidColor(t.accent))
                 }
+                Press(Icons.metrics, "Показатели системы",t.accent){keyboard?.hide();metrics()}
                 Press(Icons.close, "Закрыть поиск") { b.closeSearch() }
             }
             Mode.Carry -> Row(Modifier.height(56.dp).padding(start = 18.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {

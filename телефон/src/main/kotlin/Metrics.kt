@@ -8,6 +8,14 @@ import android.os.Process
 import android.os.StatFs
 import android.os.SystemClock
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import kotlin.math.roundToInt
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -92,6 +100,11 @@ private fun Section(title:String,data:JSONObject,phone:Boolean){
     val t=LocalTones.current
     Text(title,style=MaterialTheme.typography.titleMedium,color=t.accent)
     Text("CPU "+s.pct(if(phone)"cpu_core_pct" else "cpu_pct")+(if(phone)" · процесса (1 ядро = 100%)" else " · системы"),fontSize=13.sp)
+    if(!phone){
+        Text("Температура средняя / макс.: ${temp(s,"temperature_avg_c")} / ${temp(s,"temperature_max_c")}",fontSize=13.sp)
+        Text("Частота CPU макс.: ${freq(s)}",fontSize=13.sp)
+        Text("Swap занято ${s.bytes("swap_used")}",fontSize=13.sp)
+    }
     Text("RAM свободно ${s.bytes("ram_available")} / ${s.bytes("ram_total")}",fontSize=13.sp)
     Text("Память Полки ${s.bytes(if(phone)"process_pss" else "process_rss")} · "+if(phone)"PSS" else "RSS",fontSize=13.sp)
     Text("Диск свободно ${s.bytes("disk_available")} / ${s.bytes("disk_total")}",fontSize=13.sp)
@@ -104,35 +117,96 @@ private fun Section(title:String,data:JSONObject,phone:Boolean){
     if(lines.isEmpty())Text("Нет измерений",color=t.soft,fontSize=12.sp)
     lines.forEach{Text(it,fontSize=12.sp)}
 }
+private fun temp(s:JSONObject?,key:String)=s?.valOrNull(key)?.let{"${it.roundToInt()}°"}?:"—"
+private fun freq(s:JSONObject?)=s?.valOrNull("cpu_max_current_mhz")?.let{String.format(Locale.getDefault(),"%.1f ГГц",it/1000)}?:"—"
+private fun cpu(s:JSONObject?)=s?.valOrNull("cpu_pct")?.let{"${it.roundToInt()}%"}?:"—"
+private fun used(s:JSONObject?):String {
+    val total=s?.valOrNull("ram_total")?:return "—"
+    val free=s.valOrNull("ram_available")?:return "—"
+    return size((total-free).coerceAtLeast(0.0).toLong())
+}
+private fun swap(s:JSONObject?)=s?.bytes("swap_used")?:"—"
+
+/** Shared on-demand snapshot, sampled only while the app is visible and enabled. */
 @Composable
-fun MetricsButton(){
-    val context=LocalContext.current
+fun rememberHostMetrics(active:Boolean):State<JSONObject?>{
     val owner=LocalLifecycleOwner.current
-    var visible by remember{mutableStateOf(false)}
-    TextButton(onClick={visible=true},modifier=Modifier.fillMaxWidth()){Text("Показатели системы")}
-    if(visible){
-        var phone by remember{mutableStateOf<JSONObject?>(null)}
-        var host by remember{mutableStateOf<JSONObject?>(null)}
-        LaunchedEffect(Unit){
-            owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED){
-                val sampler=PhoneSampler(context)
+    val state=remember{mutableStateOf<JSONObject?>(null)}
+    LaunchedEffect(active,owner){
+        if(!active){state.value=null;return@LaunchedEffect}
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED){
+            try{
                 while(isActive){
-                    phone=withContext(Dispatchers.IO){sampler.sample()}
-                    host=withTimeoutOrNull(2000){
-                        try { Link.quick.newCall(Request(Link.url("metrics"))).executeAsync().use {r->if(r.isSuccessful)JSONObject(withContext(Dispatchers.IO){r.body.string()})else null} }
+                    val host=withTimeoutOrNull(2000){
+                        try{Link.quick.newCall(Request(Link.url("metrics"))).executeAsync().use{r->if(r.isSuccessful)JSONObject(withContext(Dispatchers.IO){r.body.string()})else null}}
                         catch(e:CancellationException){throw e}catch(_:Exception){null}
                     }
-                    delay(2000)
+                    state.value=host
+                    delay(if(host==null)8000 else 3000)
                 }
+            }finally{state.value=null}
+        }
+    }
+    return state
+}
+
+/** Same six categories as the host's Vitals panel. No sensor names or paths. */
+@Composable
+fun HostVitals(host:State<JSONObject?>,enabled:Boolean,modifier:Modifier=Modifier,open:()->Unit){
+    val t=LocalTones.current
+    val v=host.value?.optJSONObject("system")
+    Column(modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick=open).padding(horizontal=5.dp,vertical=4.dp)
+        .semantics{contentDescription="Показатели железа ноутбука"},horizontalAlignment=Alignment.End,verticalArrangement=Arrangement.spacedBy(1.dp)){
+        if(enabled){
+            Text("T ${temp(v,"temperature_avg_c")} / ${temp(v,"temperature_max_c")}",color=t.accent,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+            Text("CPU ${cpu(v)} · ${freq(v)}",color=t.soft,fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+            Text("RAM ${used(v)} · SW ${swap(v)}",color=t.soft,fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+        }else Text("Показатели скрыты",color=t.soft,fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+fun MetricsChip(host:State<JSONObject?>,enabled:Boolean,modifier:Modifier=Modifier,open:()->Unit){
+    val t=LocalTones.current
+    val s=host.value?.optJSONObject("system")
+    Row(modifier.clip(RoundedCornerShape(18.dp)).clickable(onClick=open).height(48.dp).padding(horizontal=6.dp)
+        .semantics{contentDescription="Показатели системы"},verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.Center){
+        Icon(Icons.metrics,null,Modifier.size(21.dp),t.accent)
+        if(enabled){
+            Spacer(Modifier.width(6.dp))
+            Column{
+                Text("CPU ${cpu(s)}",color=t.ink,fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Text("RAM ${used(s)}",color=t.soft,fontSize=10.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
             }
         }
-        AlertDialog(onDismissRequest={visible=false},title={Text("Показатели")},text={
-            Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(5.dp)){
-                phone?.let{Section("Телефон",it,true)}?:Text("Сбор первого замера…")
-                HorizontalDivider(Modifier.padding(vertical=8.dp))
-                host?.let{Section("Ноутбук",it,false)}?:Text("Ноутбук: показатели недоступны")
-                Text("Сеть: телефон — трафик Полки; ноутбук — счётчики интерфейсов без loopback. Клиент — время чтения ответа, сервер — обработка. Последние 256 операций, только текущий запуск.",fontSize=11.sp,color=LocalTones.current.soft)
-            }
-        },confirmButton={TextButton(onClick={visible=false}){Text("Закрыть")}})
     }
+}
+
+@Composable
+fun MetricsDialog(host:State<JSONObject?>,enabled:Boolean,change:(Boolean)->Unit,close:()->Unit){
+    val context=LocalContext.current
+    val owner=LocalLifecycleOwner.current
+    var phone by remember{mutableStateOf<JSONObject?>(null)}
+    val remote=host.value
+    LaunchedEffect(Unit){
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED){
+            val sampler=PhoneSampler(context)
+            while(isActive){
+                phone=withContext(Dispatchers.IO){sampler.sample()}
+                delay(3000)
+            }
+        }
+    }
+    AlertDialog(onDismissRequest=close,title={Text("Показатели")},text={
+        Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(5.dp)){
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                Text("Живые показатели в панели",modifier=Modifier.weight(1f),fontSize=13.sp)
+                Switch(checked=enabled,onCheckedChange=change)
+            }
+            remote?.let{Section("Ноутбук",it,false)}?:Text("Ноутбук: показатели недоступны")
+            HorizontalDivider(Modifier.padding(vertical=8.dp))
+            phone?.let{Section("Телефон",it,true)}?:Text("Сбор первого замера…")
+            Text("Температура: средняя и максимальная из доступных датчиков. Частота CPU: максимум текущих частот. Сеть: телефон — трафик Полки; ноутбук — счётчики интерфейсов без loopback. Последние 256 операций.",fontSize=11.sp,color=LocalTones.current.soft)
+        }
+    },confirmButton={TextButton(onClick=close){Text("Закрыть")}})
 }

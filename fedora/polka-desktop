@@ -146,6 +146,13 @@ class MetricsWindow(Gtk.Window):
                        f'Polka RSS  {fmt_bytes(v["process_rss"])}',f'Disk available  {fmt_bytes(v["disk_available"])} / {fmt_bytes(v["disk_total"])}',
                        f'Network  ↓ {fmt_bytes(v["rx_bps"])}/s   ↑ {fmt_bytes(v["tx_bps"])}/s']
                 hit,miss=d["cache_hits"],d["cache_misses"]
+                def temp(key):
+                    value=v.get(key)
+                    return "—" if value is None else f"{value:.0f}°C"
+                frequency=v.get("cpu_max_current_mhz")
+                lines[1:1]=[f'Temperature avg / max  {temp("temperature_avg_c")} / {temp("temperature_max_c")}',
+                            'Max current CPU frequency  '+("—" if frequency is None else f"{frequency/1000:.2f} GHz"),
+                            f'Swap used  {fmt_bytes(v.get("swap_used"))}']
                 lines.append(f'Thumbnail cache  {hit}/{hit+miss} hits'+(f' ({hit/(hit+miss)*100:.0f}%)' if hit+miss else ""))
                 lines.append("\nLatency  p50 / p95 / p99  ·  milliseconds")
                 for op,q in sorted(d["latency"].items()):

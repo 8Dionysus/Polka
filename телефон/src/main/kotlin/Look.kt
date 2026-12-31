@@ -55,6 +55,7 @@ fun tint(kind: Int, dark: Boolean): Color = when (kind) {
 object Icons {
     private fun line(d: String, fill: Boolean = false) = ImageVector.Builder(defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
         .addPath(addPathNodes(d), fill = if (fill) SolidColor(Color.Black) else null, stroke = SolidColor(Color.Black), strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round).build()
+    val metrics = line("M3,18h18M4,13h4l3,-7l4,10l2,-5h3")
     val search = line("M18,11a7,7 0,1 1,-14 0a7,7 0,1 1,14 0M20.5,20.5l-4.4,-4.4")
     val plus = line("M12,5v14M5,12h14")
     val sort = line("M4,7h16M7,12h10M10,17h4")

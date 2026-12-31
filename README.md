@@ -14,13 +14,13 @@ A native file browser for accessing and organizing files on a Linux computer ove
 
 ## Android → Fedora (2.4 preview)
 
-Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.5-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and leave the sharing dialog open. The Fedora application lists available phone shares, refreshes the folder contents automatically, and saves selected files to Downloads/Polka. No complete folder copy or direct phone listener is required. Access is read-only and ends when the share closes.
+Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.6-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and leave the sharing dialog open. The Fedora application lists available phone shares, refreshes the folder contents automatically, and saves selected files to Downloads/Polka. No complete folder copy or direct phone listener is required. Access is read-only and ends when the share closes.
 
 For missing desktop dependencies: `sudo dnf install python3-gobject gtk4`. See [release workflow](RELEASES.md).
 
 ## System metrics (2.5)
 
-Open **Показатели системы** on the Android home screen or the monitor icon on Fedora. Sampling runs while the panel is open. System and process metrics are distinguished; operation p50/p95/p99 are bounded to the latest 256 observations. [Common metrics contract](metrics/README.md) and [reproducible benchmark](benchmarks/README.md).
+Android 2.6 displays live hardware readings beside the host name and a compact metrics chip next to search. Tap either for details; live readings can be disabled persistently. On Fedora, open the monitor icon. Sampling pauses when the respective UI is not visible. System and process metrics are distinguished; operation p50/p95/p99 are bounded to the latest 256 observations. [Common metrics contract](metrics/README.md) and [reproducible benchmark](benchmarks/README.md).
 
 ## Architecture
 
@@ -35,7 +35,7 @@ Open **Показатели системы** on the Android home screen or the m
 
 ## Getting started
 
-[Download Polka 2.5 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.5): signed Android ARM64 APK, Fedora 45 x86-64 RPM and per-user desktop archive. Reverse sharing was tested on Android 35 and Fedora 45 using a real TLS connection, SAF folder selection, listing, exact file transfer, live refresh and revocation. Physical-phone validation remains pending.
+[Download Polka 2.6 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.6): signed Android ARM64 APK, Fedora 45 x86-64 RPM and per-user desktop archive. Reverse sharing was tested on Android 35 and Fedora 45 using a real TLS connection, SAF folder selection, listing, exact file transfer, live refresh and revocation. Physical-phone validation remains pending.
 
 Android 14+; Linux with a recent Rust toolchain and C/C++ build tools (including CMake). To build the host:
 
@@ -68,4 +68,4 @@ By default builds target ARM64; use `-Pabi=x86_64` for an x86 emulator. For rele
 
 For remote access, connect both devices to the same private Tailscale network; optional userspace service examples are in [ноутбук/tailscale](ноутбук/tailscale). Keep Polka's normal pairing and TLS protections enabled.
 
-Current source: **2.5 preview**. The project is under active development.
+Current source: **2.6 preview**. The project is under active development.

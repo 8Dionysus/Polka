@@ -16,7 +16,7 @@ impl Series {
     }
 }
 #[derive(Serialize,Clone,Debug)]
-pub struct System {pub cpu_pct:Option<f64>,pub ram_total:Option<u64>,pub ram_available:Option<u64>,pub process_rss:Option<u64>,pub disk_total:Option<u64>,pub disk_available:Option<u64>,pub rx_bps:Option<u64>,pub tx_bps:Option<u64>}
+pub struct System {pub cpu_pct:Option<f64>,pub temperature_avg_c:Option<f64>,pub temperature_max_c:Option<f64>,pub cpu_max_current_mhz:Option<u64>,pub swap_used:Option<u64>,pub ram_total:Option<u64>,pub ram_available:Option<u64>,pub process_rss:Option<u64>,pub disk_total:Option<u64>,pub disk_available:Option<u64>,pub rx_bps:Option<u64>,pub tx_bps:Option<u64>}
 #[derive(Default)]
 struct Last { at:Option<Instant>,cpu:Option<(u64,u64)>,net:Option<(u64,u64)>,system:Option<System> }
 #[derive(Serialize)]
@@ -48,9 +48,33 @@ impl Metrics {
         let mem=fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let process=fs::read_to_string("/proc/self/status").unwrap_or_default();
         let space=rustix::fs::statvfs(disk).ok();
-        let v=System{cpu_pct,ram_total:kib(&mem,"MemTotal:"),ram_available:kib(&mem,"MemAvailable:"),process_rss:kib(&process,"VmRSS:"),disk_total:space.as_ref().map(|s|s.f_blocks.saturating_mul(s.f_frsize)),disk_available:space.as_ref().map(|s|s.f_bavail.saturating_mul(s.f_frsize)),rx_bps:rates.map(|r|r.0),tx_bps:rates.map(|r|r.1)};
+        let temperatures=temperatures(Path::new("/sys/class/hwmon"));
+        let frequency=frequency(Path::new("/sys/devices/system/cpu/cpufreq"));
+        let v=System{cpu_pct,temperature_avg_c:temperatures.map(|v|v.0),temperature_max_c:temperatures.map(|v|v.1),cpu_max_current_mhz:frequency,swap_used:kib(&mem,"SwapTotal:").zip(kib(&mem,"SwapFree:")).and_then(|(t,f)|t.checked_sub(f)),ram_total:kib(&mem,"MemTotal:"),ram_available:kib(&mem,"MemAvailable:"),process_rss:kib(&process,"VmRSS:"),disk_total:space.as_ref().map(|s|s.f_blocks.saturating_mul(s.f_frsize)),disk_available:space.as_ref().map(|s|s.f_bavail.saturating_mul(s.f_frsize)),rx_bps:rates.map(|r|r.0),tx_bps:rates.map(|r|r.1)};
         *last=Last{at:Some(now),cpu:current_cpu,net:current_net,system:Some(v.clone())};v
     }
+}
+/// Available hwmon readings, not a guessed CPU-only temperature. Omit invalid sensors.
+fn temperatures(root:&Path)->Option<(f64,f64)>{
+    let mut values=Vec::new();
+    for dir in fs::read_dir(root).ok()?.flatten().take(64){
+        if let Ok(files)=fs::read_dir(dir.path()){
+            for f in files.flatten().take(256){
+                let n=f.file_name();let n=n.to_string_lossy();
+                if n.strip_prefix("temp").and_then(|x|x.strip_suffix("_input")).is_some_and(|i|!i.is_empty()&&i.bytes().all(|c|c.is_ascii_digit())){
+                    if let Some(v)=fs::read_to_string(f.path()).ok().and_then(|s|s.trim().parse::<i64>().ok()).filter(|v|(-40000..=160000).contains(v)){
+                        values.push(v as f64/1000.);
+                    }
+                }
+            }
+        }
+    }
+    if values.is_empty(){return None}Some((values.iter().sum::<f64>()/values.len() as f64,values.into_iter().fold(f64::NEG_INFINITY,f64::max)))
+}
+/// Maximum current cpufreq policy frequency, not maximum advertised boost.
+fn frequency(root:&Path)->Option<u64>{
+    fs::read_dir(root).ok()?.flatten().take(256).filter(|d|d.file_name().to_string_lossy().starts_with("policy"))
+    .filter_map(|f|fs::read_to_string(f.path().join("scaling_cur_freq")).ok()?.trim().parse::<u64>().ok().filter(|v|*v>0)).max().map(|khz|khz/1000)
 }
 fn kib(s:&str,key:&str)->Option<u64>{s.lines().find_map(|l|l.strip_prefix(key)).and_then(|l|l.split_whitespace().next()?.parse::<u64>().ok()).map(|n|n.saturating_mul(1024))}
 fn cpu(s:&str)->Option<(u64,u64)>{let fields:Vec<_>=s.lines().next()?.strip_prefix("cpu ")?.split_whitespace().take(8).map(str::parse::<u64>).collect::<Result<_,_>>().ok()?;if fields.len()<4{return None}Some((fields.iter().sum(),fields[3]+fields.get(4).copied().unwrap_or_default()))}
@@ -59,5 +83,11 @@ fn network(s:&str)->Option<(u64,u64)>{let mut r=0u64;let mut t=0u64;let mut foun
 use super::*;
 #[test]fn bounded_percentiles(){let m=Metrics::default();for us in 1..=300{m.observe("list",Duration::from_micros(us))}let s=m.snapshot(Path::new("/"));let q=&s.latency["list"];assert_eq!((q.n,q.total,q.p50_us,q.p95_us,q.p99_us),(256,300,172,288,298));}
 #[test]fn parsers(){assert_eq!(cpu("cpu 10 1 2 50 5 1 2 3 999 999"),Some((74,55)));assert_eq!(kib("MemTotal:  100 kB","MemTotal:"),Some(102400));assert_eq!(network("header\nheader\nlo: 99 0 0 0 0 0 0 0 99\neth: 10 0 0 0 0 0 0 0 20"),Some((10,20)));}
+#[test]fn sensors_fixture(){
+    let root=std::env::temp_dir().join(format!("abyss-metrics-sensors-{}",std::process::id()));let _=fs::remove_dir_all(&root);
+    let h=root.join("hwmon0");fs::create_dir_all(&h).unwrap();fs::write(h.join("temp1_input"),"42000").unwrap();fs::write(h.join("temp2_input"),"62000").unwrap();fs::write(h.join("temp3_input"),"-273000").unwrap();
+    assert_eq!(temperatures(&root),Some((52.,62.)));
+    let p=root.join("policy0");fs::create_dir_all(&p).unwrap();fs::write(p.join("scaling_cur_freq"),"3500000").unwrap();assert_eq!(frequency(&root),Some(3500));fs::remove_dir_all(root).unwrap();
+}
 #[test]fn cache_and_missing(){let m=Metrics::default();m.cache(true);m.cache(false);let s=m.snapshot(Path::new("/"));assert_eq!((s.cache_hits,s.cache_misses),(1,1));assert!(s.system.cpu_pct.is_none());assert!(s.latency.is_empty());}
 }
