@@ -12,15 +12,19 @@ A native file browser for accessing and organizing files on a Linux computer ove
 - Local network discovery, automatic route selection, and resumable transfers.
 - Mutual TLS authentication and file operations confined to the folders shared by the host.
 
-## Android → Fedora (2.4 preview)
+## Android ↔ Fedora (2.8 preview)
 
-Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.7-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and leave the sharing dialog open. The Fedora application lists available phone shares, refreshes the folder contents automatically, and saves selected files to Downloads/Polka. No complete folder copy or direct phone listener is required. Access is read-only and ends when the share closes.
+Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.8-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and optionally enable write access or background sharing. The Fedora application lists phone shares and saves selected files to Downloads/Polka. Explicitly paired folders can synchronize in both directions, preserving conflicting and previous versions rather than overwriting them silently. Deletions are not propagated. See [the sync guide](fedora/SYNC.md) for permission, conflict, and service details.
 
 For missing desktop dependencies: `sudo dnf install python3-gobject gtk4`. See [release workflow](RELEASES.md).
 
 ## System metrics (2.5)
 
-Android displays live hardware readings beside the host name. The optional bottom metrics chip appears only when the header is out of view (or inside folders). Tap either for icon-based details and settings; the laptop and phone have separate tabs. Live readings and the floating chip can be disabled independently. On Fedora, open the monitor icon. Sampling pauses when the respective UI is not visible. The 2.7 Android UI works with the existing 2.6 host service. System and process metrics are distinguished; operation p50/p95/p99 are bounded to the latest 256 observations. [Common metrics contract](metrics/README.md) and [reproducible benchmark](benchmarks/README.md).
+Android displays live hardware readings beside the host name. The optional bottom metrics chip appears only when the header is out of view (or inside folders). Tap either for icon-based details and settings; the laptop and phone have separate tabs. Live readings and the floating chip can be disabled independently. On Fedora, open the monitor icon. Sampling pauses when the respective UI is not visible. System and process metrics are distinguished; operation p50/p95/p99 are bounded to the latest 256 observations. [Common metrics contract](metrics/README.md) and [reproducible benchmark](benchmarks/README.md).
+
+## Artifact provenance (optional)
+
+A host may configure an absolute executable in `POLKA_PROVENANCE_BRIDGE`. The service passes only an already-authorized regular-file descriptor to the bridge. A paired Android client can inspect the available origin card for that file. The bridge and catalog are optional; no registry, personal identifiers or paths are bundled.
 
 ## Architecture
 
@@ -35,7 +39,7 @@ Android displays live hardware readings beside the host name. The optional botto
 
 ## Getting started
 
-[Download Polka 2.7 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.7): signed Android ARM64 APK, Fedora 45 x86-64 RPM and per-user desktop archive. Reverse sharing was tested on Android 35 and Fedora 45 using a real TLS connection, SAF folder selection, listing, exact file transfer, live refresh and revocation. Physical-phone validation remains pending.
+[Download Polka 2.8 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.8): signed Android ARM64 APK, Fedora 45 x86-64 RPM and per-user desktop archive. Write-enabled reverse sharing and two-way folder synchronization were tested with Android 35 and Fedora 45 over real TLS, including background sharing, updates and revocation. The 2.7 transport was also measured over Wi-Fi on real hardware; see the release notes. The new 2.8 flows still need physical-phone validation.
 
 Android 14+; Linux with a recent Rust toolchain and C/C++ build tools (including CMake). To build the host:
 
@@ -68,4 +72,4 @@ By default builds target ARM64; use `-Pabi=x86_64` for an x86 emulator. For rele
 
 For remote access, connect both devices to the same private Tailscale network; optional userspace service examples are in [ноутбук/tailscale](ноутбук/tailscale). Keep Polka's normal pairing and TLS protections enabled.
 
-Current source: **2.7 preview**. The project is under active development.
+Current source: **2.8 preview**. The project is under active development.
