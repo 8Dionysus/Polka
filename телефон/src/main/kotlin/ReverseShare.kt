@@ -95,8 +95,11 @@ private class PhoneTree(private val c:Context, private val tree:Uri,private val 
     }
     private fun digest(key:String):String {
         val n=nodes[key]?.takeIf{!it.folder}?:throw IOException("Unknown file")
+        return digestUri(uri(n.doc))
+    }
+    private fun digestUri(u:Uri):String {
         val md=MessageDigest.getInstance("SHA-256")
-        (cr.openInputStream(uri(n.doc))?:throw IOException("File unavailable")).use { input ->
+        (cr.openInputStream(u)?:throw IOException("File unavailable")).use { input ->
             val buf=ByteArray(256*1024)
             while(true){val r=input.read(buf);if(r<0)break;md.update(buf,0,r)}
         }
@@ -161,16 +164,27 @@ private class PhoneTree(private val c:Context, private val tree:Uri,private val 
                 if(got!=size||md.digest().joinToString(""){"%02x".format(it)}!=wanted)throw IOException("Incomplete or corrupted upload")
             }
             val current=find(key,name)
+            var backupUri:Uri?=null
             if(current!=null){
                 if(expected.isEmpty()||current.getBoolean("dir")||digest(current.getString("id"))!=expected)throw IOException("Destination changed during upload")
                 val backup="$name.polka-previous-"+UUID.randomUUID().toString().take(8)
                 if(find(key,backup)!=null)throw IOException("Backup collision")
-                renameDoc(uri(nodes[current.getString("id")]!!.doc),backup)
+                backupUri=renameDoc(uri(nodes[current.getString("id")]!!.doc),backup)
+                if(digestUri(backupUri)!=expected){
+                    // Restore only while the original name remains vacant. Provider
+                    // collisions may leave both copies, but no version is discarded.
+                    if(find(key,name)==null)runCatching{renameDoc(backupUri,name)}
+                    throw IOException("Destination changed; previous version preserved")
+                }
             }else if(expected.isNotEmpty())throw IOException("Destination disappeared")
             if(find(key,name)!=null)throw IOException("Destination reappeared")
             // Once rename starts, never delete the staged URI: provider may have changed its identity.
             staged=null
-            renameDoc(part,name)
+            try{renameDoc(part,name)}
+            catch(e:Exception){
+                if(backupUri!=null&&find(key,name)==null)runCatching{renameDoc(backupUri,name)}
+                throw e
+            }
             return JSONObject().put("name",name).put("hash",wanted).toString().toByteArray()
         }finally { staged?.let{runCatching{D.deleteDocument(cr,it)}} }
     }
