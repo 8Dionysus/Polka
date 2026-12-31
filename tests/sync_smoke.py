@@ -55,6 +55,36 @@ class SyncTest(unittest.TestCase):
         (self.phone/"sub").mkdir();(self.phone/"sub"/"nested").write_text("nested")
         self.assertEqual(self.run_sync()["received"],1)
         self.assertEqual((self.local/"sub"/"nested").read_text(),"nested")
+    def test_concurrent_edit_before_replacement(self):
+        path=self.local/"a";path.write_text("old")
+        (self.phone/"a").write_text("old");self.run_sync()
+        (self.phone/"a").write_text("remote update")
+        rename=p.rename_noreplace
+        def race(src,dst):
+            if pathlib.Path(src)==path:path.write_text("concurrent local")
+            return rename(src,dst)
+        p.rename_noreplace=race
+        try:
+            with self.assertRaises(RuntimeError):self.run_sync()
+        finally:p.rename_noreplace=rename
+        self.assertEqual(path.read_text(),"concurrent local")
+        self.assertEqual((self.phone/"a").read_text(),"remote update")
+    def test_concurrent_creation_after_vacancy(self):
+        path=self.local/"a";path.write_text("old")
+        (self.phone/"a").write_text("old");self.run_sync()
+        (self.phone/"a").write_text("remote update")
+        rename=p.rename_noreplace
+        def race(src,dst):
+            result=rename(src,dst)
+            if pathlib.Path(src)==path:path.write_text("concurrent replacement")
+            return result
+        p.rename_noreplace=race
+        try:
+            with self.assertRaises(RuntimeError):self.run_sync()
+        finally:p.rename_noreplace=rename
+        self.assertEqual(path.read_text(),"concurrent replacement")
+        self.assertEqual(next(self.local.glob("a.polka-previous-*")).read_text(),"old")
+        self.assertEqual((self.phone/"a").read_text(),"remote update")
     def test_interrupted_download(self):
         (self.phone/"broken").write_bytes(b"long payload");self.cut=True
         with self.assertRaises(RuntimeError):self.run_sync()

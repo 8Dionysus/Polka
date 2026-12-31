@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Native GTK4 reader for a live phone share. No network listener in the GUI."""
-import json, os, socket, tempfile, threading, subprocess, pathlib, shutil, hashlib, uuid, fcntl
+import json, os, socket, tempfile, threading, subprocess, pathlib, shutil, hashlib, uuid, fcntl, ctypes
 import gi
 gi.require_version("Gtk","4.0")
 from gi.repository import Gtk, Gio, GLib, Pango
@@ -102,6 +102,16 @@ def local_path(root,components):
         if p.is_symlink():raise RuntimeError("Destination is a symbolic link")
     return p
 
+def rename_noreplace(source,dest):
+    # Linux atomic rename with a no-clobber condition; fail safely on unsupported filesystems.
+    libc=ctypes.CDLL(None,use_errno=True)
+    rename=libc.renameat2
+    rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+    rename.restype=ctypes.c_int
+    if rename(-100,os.fsencode(source),-100,os.fsencode(dest),1):
+        err=ctypes.get_errno()
+        raise OSError(err,os.strerror(err),str(dest))
+
 def pull_to(peer,e,dest,want,expected=None,share=""):
     dest=pathlib.Path(dest)
     if dest.is_symlink():raise RuntimeError("Destination is a symbolic link")
@@ -114,10 +124,16 @@ def pull_to(peer,e,dest,want,expected=None,share=""):
         else:
             if not dest.is_file() or digest(dest)!=expected:raise RuntimeError("Destination changed")
             backup=dest.with_name(dest.name+".polka-previous-"+uuid.uuid4().hex[:8])
-            with open(dest,"rb") as src,open(backup,"xb") as out:
-                shutil.copyfileobj(src,out);out.flush();os.fsync(out.fileno())
-            if digest(backup)!=expected or digest(dest)!=expected:raise RuntimeError("Destination changed; backup preserved")
-            os.replace(part,dest)
+            # Move the actual inode, not a copy. Even an open writer keeps writing to
+            # the preserved version, never to the newly published replacement.
+            rename_noreplace(dest,backup)
+            if backup.is_symlink() or not backup.is_file() or digest(backup)!=expected:
+                # Restore only if the name is still vacant; otherwise preserve both.
+                try:rename_noreplace(backup,dest)
+                except OSError:pass
+                raise RuntimeError("Destination changed; version preserved")
+            try:os.link(part,dest)
+            except FileExistsError:raise RuntimeError("Destination reappeared; previous version preserved")
         fd=os.open(dest.parent,os.O_RDONLY|os.O_DIRECTORY)
         try:os.fsync(fd)
         finally:os.close(fd)
