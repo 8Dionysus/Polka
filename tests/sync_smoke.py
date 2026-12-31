@@ -136,6 +136,14 @@ class SyncTest(unittest.TestCase):
         other=self.base/"other";other.mkdir()
         p.remember_pair("peer","share",["Test","nested"],other)
         self.assertFalse(p.read_json(config)["background"])
+    def test_background_rejects_local_folder_redirect(self):
+        config=p.remember_pair("peer","share",["Test"],self.local)
+        p.set_background(config,True)
+        other=self.base/"other";other.mkdir()
+        self.local.rename(self.base/"old-local");self.local.symlink_to(other,target_is_directory=True)
+        (self.phone/"a").write_text("phone")
+        with self.assertRaises(RuntimeError):p.run_saved_pair(config,p.read_json(config))
+        self.assertFalse((other/"a").exists())
     def test_background_toggle_service_contract(self):
         config=p.remember_pair("peer","share",["Test"],self.local)
         other=p.remember_pair("peer","share",["Other"],self.local)

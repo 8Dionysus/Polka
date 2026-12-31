@@ -18,6 +18,7 @@ folder each time, and never follows a different share. A per-pair lock excludes 
 and automatic passes. Turn off individual pairs or use **Stop all background sync**
 to stop and disable the user service; a file already transferring may finish safely.
 Changing the local folder disables background access for that pair until opted in again.
+A moved or replaced local folder (including a symlink redirect) is rejected until reselected.
 Android must still allow the selected folder; its background service is independent.
 
 - Identical bytes are skipped; changes on either side are transferred.

@@ -172,12 +172,16 @@ def config_lock(path):
 
 def remember_pair(peer,share,remote_path,root):
     target=pair_config(peer,share,remote_path)
-    local=str(pathlib.Path(root).resolve(strict=True))
+    selected=pathlib.Path(root).resolve(strict=True)
+    if not selected.is_dir():raise RuntimeError("Select a local folder")
+    local=str(selected);identity=selected.stat()
     with config_lock(target):
         old=read_json(target,{})
         if not isinstance(old,dict):old={}
-        enabled=old.get("background") is True and old.get("local")==local
-        value={"peer":peer,"share":share,"remote_path":list(remote_path),"local":local,"background":enabled}
+        enabled=(old.get("background") is True and old.get("local")==local and
+                 old.get("local_dev")==identity.st_dev and old.get("local_ino")==identity.st_ino)
+        value={"peer":peer,"share":share,"remote_path":list(remote_path),"local":local,
+               "local_dev":identity.st_dev,"local_ino":identity.st_ino,"background":enabled}
         atomic_json(target,value)
     return target
 
@@ -195,11 +199,19 @@ def saved_pairs():
         rows.append((path,row))
     return rows
 
+def verify_local_pair(row):
+    local=pathlib.Path(row["local"])
+    if not local.is_dir() or local.resolve(strict=True)!=local:
+        raise RuntimeError("Local folder moved or unavailable; select it again")
+    identity=local.stat()
+    if row.get("local_dev")!=identity.st_dev or row.get("local_ino")!=identity.st_ino:
+        raise RuntimeError("Local folder identity changed; select it again")
+
 def set_background(path,enabled):
     with config_lock(path):
         row=read_json(path)
         if not row:raise RuntimeError("Saved pair disappeared")
-        if enabled and not pathlib.Path(row["local"]).is_dir():raise RuntimeError("Local folder unavailable")
+        if enabled:verify_local_pair(row)
         row["background"]=bool(enabled)
         atomic_json(path,row)
     return row
@@ -248,6 +260,7 @@ def run_saved_pair(path,pair):
     def guard():
         current=read_json(path,{})
         if current!=pair or current.get("background") is not True:raise SyncCancelled("Pair disabled or changed")
+        verify_local_pair(pair)
     guard()
     node=resolve_remote(pair)
     guard()
@@ -305,7 +318,8 @@ def sync_pair(peer,node,share,remote_path,root,guard=lambda:None):
     key=hashlib.sha256(json.dumps([peer,share,remote_path,str(root)]).encode()).hexdigest()
     state=state_dir()/(key+".json")
     with open(pair_config(peer,share,remote_path).with_suffix(".sync.lock"),"a") as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise RuntimeError("This pair is already synchronizing")
         guard()
         old=json.loads(state.read_text()) if state.exists() else {}
         left,ldirs=local_scan(root,guard);right,rdirs=remote_scan(peer,node,share,guard)
@@ -430,7 +444,7 @@ class Window(Gtk.ApplicationWindow):
         def run(path):
             previous=read_json(config,{})
             remember_pair(peer,share,remote_path,path)
-            if previous.get("background") is True and previous.get("local")!=str(pathlib.Path(path).resolve()):
+            if previous.get("background") is True and not read_json(config,{}).get("background"):
                 # Changing the local destination is not consent for a new background pair.
                 if not any(row.get("background") is True for _,row in saved_pairs()):
                     def disable():
