@@ -86,6 +86,7 @@ fun Screen(b: Browser) {
     var reading by b::reading
     var naming by remember { mutableStateOf<Item?>(null) }
     var making by remember { mutableStateOf(false) }
+    var originItem by remember { mutableStateOf<Item?>(null) }
     val places = remember { Places() }
 
     val life = LocalLifecycleOwner.current
@@ -153,7 +154,7 @@ fun Screen(b: Browser) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),horizontalAlignment=Alignment.CenterHorizontally) {
                 Moving()
                 NoteBar(b)
-                Bottom(b, here, { making = true }, { naming = it }, { previews = true }, hostMetrics, liveMetrics, bottomVitals, { metricsOpen=true }, { scanning=true })
+                Bottom(b, here, { making = true }, { naming = it }, { previews = true }, hostMetrics, liveMetrics, bottomVitals, { metricsOpen=true }, { scanning=true }, { originItem=it })
             }
 
             AnimatedVisibility(scanning, enter = fadeIn() + scaleIn(spring(.9f, 420f), .92f, TransformOrigin(.9f, .1f)), exit = fadeOut() + scaleOut(targetScale = .92f, transformOrigin = TransformOrigin(.9f, .1f))) { Scanner { scanning = false; b.path.clear() } }
@@ -168,6 +169,7 @@ fun Screen(b: Browser) {
         {liveMetrics=it;metricPrefs.edit().putBoolean("live",it).apply()},
         {floatingMetrics=it;metricPrefs.edit().putBoolean("floating",it).apply()},
         {metricsOpen=false})
+    originItem?.let { OriginDialog(it.addr,it.e.name) { originItem=null } }
     if (making) NameDialog("Новая папка", "", "Создать", { making = false }) { b.mkdir(it) }
     naming?.let { i -> NameDialog("Новое имя", i.e.name, "Переименовать", { naming = null }) { b.rename(i.addr, i.e, it) } }
 }
@@ -364,7 +366,7 @@ fun Badge(e: Entry, addr: String, dp: Int, m: Modifier = Modifier.size(dp.dp)) {
 private enum class Mode { Plain, Search, Chosen, Carry }
 
 @Composable
-private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit, previews: () -> Unit, hostMetrics:State<JSONObject?>, liveMetrics:Boolean, bottomVitals:Boolean, metrics:()->Unit, scan:()->Unit) {
+private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit, previews: () -> Unit, hostMetrics:State<JSONObject?>, liveMetrics:Boolean, bottomVitals:Boolean, metrics:()->Unit, scan:()->Unit, origin:(Item)->Unit) {
     val t = LocalTones.current
     val c = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -431,6 +433,7 @@ private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit
                     val sum = held.values.sumOf { it.size }
                     Text("Выбрано: ${held.size}" + if (sum > 0) " · ${size(sum)}" else "", Modifier.weight(1f), fontSize = 15.sp, color = t.soft)
                     Press(Icons.all, "Выбрать всё") { (b.hits?.map { Item("${it.parent}/${it.name}", it) } ?: s?.entries.orEmpty().filter { b.hidden || !it.hidden }.map { Item("${s!!.addr}/${it.name}", it) }).forEach { b.chosen[it.addr] = it.e } }
+                    if(held.size==1 && !files[0].second.isFolder) Press(Icons.doc,"Происхождение") { origin(Item(files[0].first,files[0].second)) }
                     Press(Icons.close, "Снять выбор") { b.chosen.clear() }
                 }
                 Row(Modifier.fillMaxWidth()) {

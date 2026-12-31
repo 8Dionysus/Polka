@@ -76,6 +76,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/reverse/stop", post(crate::reverse::stop))
         .route("/v1/roots", get(roots))
         .route("/v1/metrics", get(metrics))
+        .route("/v1/provenance", get(provenance))
         .route("/v1/list", get(list))
         .route("/v1/find", get(find))
         .route("/v1/thumb", get(thumb))
@@ -150,6 +151,17 @@ async fn list(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
 async fn find(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
     let s = app.shelf();
     Ok(proto(&disk(move || s.find(&a.p, &a.q)).await?))
+}
+
+async fn provenance(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
+    let s = app.shelf();
+    // Same authorized shelf opening as ordinary file access; never accept host paths.
+    let fd = disk(move || -> Result<_, Fail> {
+        let fd=s.at(&a.p)?.open(OFlags::RDONLY | OFlags::NONBLOCK)?;
+        if !fs::metadata(fd_path(&fd))?.is_file() { return Err(Fail::NotFound) }
+        Ok(fd)
+    }).await?;
+    Ok(crate::provenance::observe(fd).await)
 }
 
 async fn thumb(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
