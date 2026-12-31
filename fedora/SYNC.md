@@ -10,7 +10,15 @@ orphaned grants are released on next app start.
 On Fedora, open the phone's shared folder. Select Send to create a file without replacing
 an existing name, or Sync to choose a local folder. The selected pair and last successful
 SHA-256 manifest are stored in the user's XDG state directory. Subsequent Sync actions
-can reuse that pair. A sync is explicit and one-pass, not a continuously running watcher.
+can reuse that pair. Manual sync is one-pass. Open **Pairs** and enable **Background sync**
+for a saved pair to opt into a user systemd service that checks every two minutes even
+after closing the Fedora window. It is off by default; an unavailable phone/share backs
+off from 30 seconds up to 15 minutes. The service resolves the same explicitly shared
+folder each time, and never follows a different share. A per-pair lock excludes manual
+and automatic passes. Turn off individual pairs or use **Stop all background sync**
+to stop and disable the user service; a file already transferring may finish safely.
+Changing the local folder disables background access for that pair until opted in again.
+Android must still allow the selected folder; its background service is independent.
 
 - Identical bytes are skipped; changes on either side are transferred.
 - Deletions are not propagated: the remaining copy restores the missing file.

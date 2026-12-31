@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Native GTK4 reader for a live phone share. No network listener in the GUI."""
-import json, os, socket, tempfile, threading, subprocess, pathlib, shutil, hashlib, uuid, fcntl, ctypes
+import json, os, socket, tempfile, threading, subprocess, pathlib, shutil, hashlib, uuid, fcntl, ctypes, sys, time, signal, contextlib
 import gi
 gi.require_version("Gtk","4.0")
 from gi.repository import Gtk, Gio, GLib, Pango
@@ -69,22 +69,25 @@ def state_dir():
     d=pathlib.Path(os.environ.get("XDG_STATE_HOME",pathlib.Path.home()/".local/state"))/"polka"/"sync"
     d.mkdir(mode=0o700,parents=True,exist_ok=True);return d
 
-def local_scan(root):
+def local_scan(root,guard=lambda:None):
     files={};dirs={()}
     def scan(d,rel):
         if len(rel)>128:raise RuntimeError("Directory tree too deep")
         for p in d.iterdir():
+            guard()
             if internal(p.name) or p.is_symlink():continue
             key=rel+(valid_name(p.name),)
             if p.is_dir():dirs.add(key);scan(p,key)
             elif p.is_file():files[key]=digest(p)
     scan(root,());return files,dirs
 
-def remote_scan(peer,node,share):
+def remote_scan(peer,node,share,guard=lambda:None):
     files={};dirs={():node};seen={node}
     def scan(parent,rel):
         if len(rel)>128:raise RuntimeError("Phone directory tree too deep")
+        guard()
         for e in request("list",peer,parent,share=share):
+            guard()
             name=valid_name(e["name"])
             if internal(name):continue
             key=rel+(name,)
@@ -143,15 +146,157 @@ def pair_config(peer,share,remote_path):
     key=hashlib.sha256(json.dumps([peer,share,remote_path]).encode()).hexdigest()
     return state_dir()/(key+".pair.json")
 
-def remember_pair(peer,share,remote_path,root):
-    target=pair_config(peer,share,remote_path)
-    fd,tmp=tempfile.mkstemp(prefix=".pair-",dir=target.parent)
+SYNC_INTERVAL=120
+SYNC_MAX_BACKOFF=900
+class SyncCancelled(Exception):pass
+
+def read_json(path,default=None):
+    try:return json.loads(path.read_text())
+    except (FileNotFoundError,ValueError,OSError):return default
+
+def atomic_json(path,value):
+    fd,tmp=tempfile.mkstemp(prefix=".polka-state-",dir=path.parent)
     try:
-        with os.fdopen(fd,"w") as f:json.dump({"local":str(pathlib.Path(root).resolve())},f);f.flush();os.fsync(f.fileno())
-        os.replace(tmp,target)
+        with os.fdopen(fd,"w") as f:json.dump(value,f);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+        dfd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(dfd)
+        finally:os.close(dfd)
     finally:pathlib.Path(tmp).unlink(missing_ok=True)
 
-def sync_pair(peer,node,share,remote_path,root):
+@contextlib.contextmanager
+def config_lock(path):
+    with open(path.with_suffix(".config.lock"),"a") as f:
+        fcntl.flock(f,fcntl.LOCK_EX)
+        yield
+
+def remember_pair(peer,share,remote_path,root):
+    target=pair_config(peer,share,remote_path)
+    local=str(pathlib.Path(root).resolve(strict=True))
+    with config_lock(target):
+        old=read_json(target,{})
+        if not isinstance(old,dict):old={}
+        enabled=old.get("background") is True and old.get("local")==local
+        value={"peer":peer,"share":share,"remote_path":list(remote_path),"local":local,"background":enabled}
+        atomic_json(target,value)
+    return target
+
+def saved_pairs():
+    rows=[]
+    for path in sorted(state_dir().glob("*.pair.json")):
+        row=read_json(path,{})
+        if not isinstance(row,dict):continue
+        try:
+            if not (isinstance(row["peer"],str) and isinstance(row["share"],str) and row["share"] and
+                    isinstance(row["local"],str) and isinstance(row["remote_path"],list) and row["remote_path"] and
+                    all(isinstance(x,str) and x for x in row["remote_path"])):continue
+            if pair_config(row["peer"],row["share"],row["remote_path"])!=path:continue
+        except KeyError:continue
+        rows.append((path,row))
+    return rows
+
+def set_background(path,enabled):
+    with config_lock(path):
+        row=read_json(path)
+        if not row:raise RuntimeError("Saved pair disappeared")
+        if enabled and not pathlib.Path(row["local"]).is_dir():raise RuntimeError("Local folder unavailable")
+        row["background"]=bool(enabled)
+        atomic_json(path,row)
+    return row
+
+def service_command(enabled):
+    cmd=["systemctl","--user","enable","--now","polka-sync.service"] if enabled else ["systemctl","--user","disable","--now","polka-sync.service"]
+    result=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
+    if result.returncode:raise RuntimeError(result.stderr.strip() or "Could not update Polka background service")
+
+def toggle_background(path,enabled):
+    with config_lock(state_dir()/"service-control.json"):
+        row=set_background(path,enabled)
+        if enabled:
+            try:service_command(True)
+            except Exception:
+                set_background(path,False)
+                raise
+        elif not any(r.get("background") is True for _,r in saved_pairs()):
+            service_command(False)
+        return row
+
+def stop_all_background():
+    with config_lock(state_dir()/"service-control.json"):
+        for path,_ in saved_pairs():set_background(path,False)
+        service_command(False)
+
+def disable_if_no_pairs():
+    with config_lock(state_dir()/"service-control.json"):
+        if not any(row.get("background") is True for _,row in saved_pairs()):service_command(False)
+
+def pair_status(path):
+    return path.with_name(path.name.replace(".pair.json",".status.json"))
+
+def resolve_remote(pair):
+    rows=request("devices")
+    match=next((r for r in rows if r.get("peer")==pair["peer"] and r.get("share")==pair["share"]),None)
+    if match is None or not match.get("writable"):raise RuntimeError("Waiting for writable phone share")
+    node="root"
+    for name in pair["remote_path"][1:]:
+        matches=[r for r in request("list",pair["peer"],node,share=pair["share"]) if r["name"]==name]
+        if len(matches)!=1 or not matches[0]["dir"]:raise RuntimeError("Phone folder unavailable or ambiguous")
+        node=matches[0]["id"]
+    return node
+
+def run_saved_pair(path,pair):
+    def guard():
+        current=read_json(path,{})
+        if current!=pair or current.get("background") is not True:raise SyncCancelled("Pair disabled or changed")
+    guard()
+    node=resolve_remote(pair)
+    guard()
+    return sync_pair(pair["peer"],node,pair["share"],pair["remote_path"],pair["local"],guard=guard)
+
+class SyncScheduler:
+    def __init__(self):
+        self.jobs={}
+    def tick(self,now=None):
+        real_clock=now is None
+        now=time.monotonic() if real_clock else now
+        active={p:r for p,r in saved_pairs() if r.get("background") is True}
+        self.jobs={p:j for p,j in self.jobs.items() if p in active and j["pair"]==active[p]}
+        for p,pair in active.items():
+            job=self.jobs.setdefault(p,{"pair":pair,"due":now,"failures":0})
+            if now<job["due"]:continue
+            status={"checked_at":int(time.time())}
+            try:
+                stats=run_saved_pair(p,pair)
+                job["failures"]=0;delay=SYNC_INTERVAL
+                status.update(state="ok",stats=stats)
+            except SyncCancelled:
+                self.jobs.pop(p,None);continue
+            except Exception as e:
+                job["failures"]+=1
+                delay=min(SYNC_MAX_BACKOFF,30*(2**min(job["failures"]-1,5)))
+                status.update(state="waiting",error=str(e)[:500])
+            # Use completion time for real scheduling; tests can supply a monotonic clock.
+            finished=time.monotonic() if real_clock else now
+            job["due"]=finished+delay
+            status["next_at"]=int(time.time()+delay)
+            atomic_json(pair_status(p),status)
+        return bool(active)
+
+def sync_daemon(once=False):
+    def stop(*_):raise SystemExit(0)
+    signal.signal(signal.SIGTERM,stop)
+    signal.signal(signal.SIGINT,stop)
+    scheduler=SyncScheduler()
+    # Extra daemon lock guards direct CLI invocation on top of the systemd service.
+    with open(state_dir()/"daemon.lock","a") as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return 0
+        while True:
+            active=scheduler.tick()
+            if once or not active:return 0
+            time.sleep(5)
+
+def sync_pair(peer,node,share,remote_path,root,guard=lambda:None):
     """One pass; manifest stores observed *both* sides after success.
     Deletions are repaired rather than propagated. Both-changed keeps both originals.
     """
@@ -159,12 +304,14 @@ def sync_pair(peer,node,share,remote_path,root):
     if not root.is_dir() or not share:raise RuntimeError("Select a writable share and a directory")
     key=hashlib.sha256(json.dumps([peer,share,remote_path,str(root)]).encode()).hexdigest()
     state=state_dir()/(key+".json")
-    with open(state.with_suffix(".lock"),"a") as lock:
+    with open(pair_config(peer,share,remote_path).with_suffix(".sync.lock"),"a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        guard()
         old=json.loads(state.read_text()) if state.exists() else {}
-        left,ldirs=local_scan(root);right,rdirs=remote_scan(peer,node,share)
+        left,ldirs=local_scan(root,guard);right,rdirs=remote_scan(peer,node,share,guard)
         if (ldirs & right.keys()) or (rdirs.keys() & left.keys()):raise RuntimeError("Folder/file name collision; nothing changed")
         for d in sorted(ldirs|rdirs.keys(),key=lambda p:(len(p),p)):
+            guard()
             if d not in ldirs:
                 path=local_path(root,d);path.mkdir();ldirs.add(d)
             if d not in rdirs:
@@ -172,6 +319,7 @@ def sync_pair(peer,node,share,remote_path,root):
         stats={"sent":0,"received":0,"conflicts":0,"unchanged":0}
         baseline={}
         for k in sorted(left.keys()|right.keys()):
+            guard()
             l=left.get(k);r,e=right.get(k,(None,None));path=local_path(root,k);parent=rdirs[k[:-1]]
             existing=old.get("/".join(k),[None,None])
             if l==r:stats["unchanged"]+=1
@@ -191,15 +339,13 @@ def sync_pair(peer,node,share,remote_path,root):
                 elif localcopy.is_symlink() or digest(localcopy)!=r:raise RuntimeError("Local conflict name collision")
                 name=path.name+".polka-conflict-fedora-"+l[:12]
                 row=next((x for x in request("list",peer,parent,share=share) if x["name"]==name),None)
+                guard()
                 if row is None:upload(peer,parent,path,name=name,share=share)
                 elif row["dir"] or request("hash",peer,row["id"],share=share)["hash"]!=l:raise RuntimeError("Phone conflict name collision")
                 stats["conflicts"]+=1
             baseline["/".join(k)]=[l,r]
-        fd,tmp=tempfile.mkstemp(prefix=key+".",dir=state.parent)
-        try:
-            with os.fdopen(fd,"w") as f:json.dump(baseline,f);f.flush();os.fsync(f.fileno())
-            os.replace(tmp,state)
-        finally:pathlib.Path(tmp).unlink(missing_ok=True)
+        guard()
+        atomic_json(state,baseline)
         return stats
 
 class Window(Gtk.ApplicationWindow):
@@ -214,6 +360,7 @@ class Window(Gtk.ApplicationWindow):
         metrics=Gtk.Button.new_from_icon_name("utilities-system-monitor-symbolic");metrics.set_tooltip_text("System metrics");metrics.connect("clicked",lambda *_:MetricsWindow(self).present());hb.pack_end(metrics)
         self.send=Gtk.Button.new_from_icon_name("document-send-symbolic");self.send.set_tooltip_text("Send file to this folder");self.send.connect("clicked",self.send_file);hb.pack_end(self.send)
         self.sync=Gtk.Button(label="Sync");self.sync.set_tooltip_text("Synchronize selected phone and Fedora folders");self.sync.connect("clicked",self.choose_sync);hb.pack_end(self.sync)
+        pairs=Gtk.Button(label="Pairs");pairs.set_tooltip_text("Manage saved pairs and background synchronization");pairs.connect("clicked",lambda *_:PairsWindow(self).present());hb.pack_end(pairs)
         self.send.set_sensitive(False);self.sync.set_sensitive(False)
         body=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12);body.set_margin_top(16);body.set_margin_bottom(16);body.set_margin_start(20);body.set_margin_end(20);self.set_child(body)
         self.title=Gtk.Label(label="Phone shares",xalign=0);self.title.add_css_class("title-1");body.append(self.title)
@@ -281,7 +428,15 @@ class Window(Gtk.ApplicationWindow):
             try:saved=json.loads(config.read_text())["local"]
             except (OSError,ValueError,KeyError):pass
         def run(path):
+            previous=read_json(config,{})
             remember_pair(peer,share,remote_path,path)
+            if previous.get("background") is True and previous.get("local")!=str(pathlib.Path(path).resolve()):
+                # Changing the local destination is not consent for a new background pair.
+                if not any(row.get("background") is True for _,row in saved_pairs()):
+                    def disable():
+                        try:disable_if_no_pairs()
+                        except Exception as e:GLib.idle_add(self.status.set_text,str(e))
+                    threading.Thread(target=disable,daemon=True).start()
             selected(path)
         if saved and pathlib.Path(saved).is_dir():
             dialog=Gtk.MessageDialog(transient_for=self,modal=True,text="Synchronize both folders?",secondary_text=saved+" ↔ "+"/".join(remote_path)+"\nNo deletions are propagated. Conflicts preserve both versions.")
@@ -336,6 +491,66 @@ class Window(Gtk.ApplicationWindow):
             self.status.set_text("Receiving "+e["name"]+"…")
             self.async_job(lambda:download(self.peer,e,self.share),lambda p:self.status.set_text("Saved: "+str(p)));return
         self.entries=None;self.refresh()
+
+class PairsWindow(Gtk.Window):
+    def __init__(self,parent):
+        super().__init__(title="Polka · Saved sync pairs",transient_for=parent,modal=True)
+        self.set_default_size(550,420)
+        box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12,margin_top=20,margin_bottom=20,margin_start=20,margin_end=20)
+        self.set_child(box)
+        box.append(Gtk.Label(label="Automatic synchronization",xalign=0,css_classes=["title-1"]))
+        box.append(Gtk.Label(label="Opt in to sync a saved pair every 2 minutes, including when this window is closed. The phone must share that folder with write access. No deletions are propagated.",xalign=0,wrap=True))
+        self.message=Gtk.Label(xalign=0,wrap=True);self.message.add_css_class("dim-label");box.append(self.message)
+        panel=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8)
+        scroll=Gtk.ScrolledWindow(vexpand=True);scroll.set_child(panel);box.append(scroll)
+        self.switches=[]
+        for path,row in saved_pairs():
+            card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4)
+            panel.append(card)
+            card.append(Gtk.Label(label=" / ".join(row["remote_path"]),xalign=0,wrap=True))
+            target=Gtk.Label(label=row["local"],xalign=0,wrap=True);target.add_css_class("dim-label");card.append(target)
+            last=read_json(pair_status(path),{})
+            if last.get("state")=="ok":
+                stats=last.get("stats",{})
+                detail=f"Last check: {stats.get('sent',0)} sent · {stats.get('received',0)} received · {stats.get('conflicts',0)} conflicts"
+            elif last.get("state")=="waiting":detail=last.get("error","Waiting")
+            else:detail="Not checked yet"
+            card.append(Gtk.Label(label=detail,xalign=0,wrap=True))
+            toggle=Gtk.CheckButton(label="Background sync",active=row.get("background") is True)
+            card.append(toggle)
+            ident=toggle.connect("toggled",lambda t,p=path:self.changed(t,p))
+            self.switches.append((toggle,ident,path))
+            panel.append(Gtk.Separator())
+        if not self.switches:panel.append(Gtk.Label(label="Use Sync in a writable phone folder to save your first pair.",xalign=0,wrap=True))
+        self.stop=Gtk.Button(label="Stop all background sync");self.stop.set_sensitive(bool(self.switches));self.stop.connect("clicked",self.stop_all);box.append(self.stop)
+    def changed(self,toggle,path):
+        desired=toggle.get_active()
+        for t,_,_ in self.switches:t.set_sensitive(False)
+        self.stop.set_sensitive(False)
+        self.message.set_text("Updating background service…")
+        def work():
+            try:toggle_background(path,desired);error=None
+            except Exception as e:error=str(e)
+            GLib.idle_add(self.finished,error)
+        threading.Thread(target=work,daemon=True).start()
+    def stop_all(self,*_):
+        for t,_,_ in self.switches:t.set_sensitive(False)
+        self.stop.set_sensitive(False)
+        self.message.set_text("Stopping background sync…")
+        def work():
+            try:
+                stop_all_background();error=None
+            except Exception as e:error=str(e)
+            GLib.idle_add(self.finished,error)
+        threading.Thread(target=work,daemon=True).start()
+    def finished(self,error):
+        for toggle,ident,path in self.switches:
+            toggle.handler_block(ident)
+            toggle.set_active(read_json(path,{}).get("background") is True)
+            toggle.handler_unblock(ident);toggle.set_sensitive(True)
+        self.stop.set_sensitive(bool(self.switches))
+        self.message.set_text(error or "Preferences saved.")
+        return False
 
 def fmt_bytes(value):
     if value is None:return "—"
@@ -402,4 +617,7 @@ class App(Gtk.Application):
                 subprocess.Popen(["sh","-c","systemctl --user daemon-reload && systemctl --user start polka.service"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             Window(self).present()
         else:self.get_active_window().present()
-if __name__=="__main__":App().run()
+if __name__=="__main__":
+    if sys.argv[1:] in (["--sync-daemon"],["--sync-once"]):
+        raise SystemExit(sync_daemon(once="--sync-once" in sys.argv))
+    App().run()

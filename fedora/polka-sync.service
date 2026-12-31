@@ -1,0 +1,16 @@
+[Unit]
+Description=Polka opt-in background folder synchronization
+Wants=polka.service
+After=polka.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/polka-desktop --sync-daemon
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=15
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

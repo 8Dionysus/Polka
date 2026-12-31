@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fedora sync engine with synthetic phone, conflict/incomplete-file scenarios."""
-import importlib.machinery, importlib.util, pathlib, tempfile, os, unittest, hashlib
+import importlib.machinery, importlib.util, pathlib, tempfile, os, unittest, hashlib, fcntl
 loader=importlib.machinery.SourceFileLoader("polka_desktop",str(pathlib.Path(__file__).resolve().parents[1]/"fedora/polka-desktop"))
 spec=importlib.util.spec_from_loader(loader.name,loader)
 p=importlib.util.module_from_spec(spec);loader.exec_module(p)
@@ -12,11 +12,14 @@ class SyncTest(unittest.TestCase):
         self.addCleanup(self.restore)
         self.original=p.request;p.request=self.request
         self.cut=False
+        self.online=True
+        self.active_share="share"
     def restore(self):
         p.request=self.original
         if self.oldenv is None:os.environ.pop("XDG_STATE_HOME",None)
         else:os.environ["XDG_STATE_HOME"]=self.oldenv
     def request(self,op,peer="",node="",destination=None,size=None,source=None,**kw):
+        if op=="devices":return [dict(peer="peer",share=self.active_share,writable=True)] if self.online else []
         a=self.phone if node=="root" else self.phone/node
         def row(f):
             return {"id":str(f.relative_to(self.phone)),"name":f.name,"dir":f.is_dir(),"size":f.stat().st_size,"mtime":0}
@@ -85,6 +88,81 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(path.read_text(),"concurrent replacement")
         self.assertEqual(next(self.local.glob("a.polka-previous-*")).read_text(),"old")
         self.assertEqual((self.phone/"a").read_text(),"remote update")
+    def test_background_opt_in_schedule_and_backoff(self):
+        config=p.remember_pair("peer","share",["Test"],self.local)
+        (self.phone/"a").write_text("phone")
+        sch=p.SyncScheduler()
+        self.assertFalse(sch.tick(now=0))
+        self.assertFalse((self.local/"a").exists())
+        p.set_background(config,True)
+        self.online=False
+        self.assertTrue(sch.tick(now=0))
+        self.assertEqual(sch.jobs[config]["due"],30)
+        self.assertEqual(p.read_json(p.pair_status(config))["state"],"waiting")
+        self.assertTrue(sch.tick(now=29))
+        self.assertEqual(sch.jobs[config]["failures"],1)
+        self.assertTrue(sch.tick(now=30))
+        self.assertEqual(sch.jobs[config]["due"],90)
+        self.online=True
+        self.active_share="different"
+        sch.tick(now=90)
+        self.assertFalse((self.local/"a").exists())
+        self.assertEqual(sch.jobs[config]["due"],210)
+        self.active_share="share"
+        sch.tick(now=210)
+        self.assertEqual((self.local/"a").read_text(),"phone")
+        self.assertEqual(sch.jobs[config]["due"],330)
+        self.assertEqual(p.read_json(p.pair_status(config))["state"],"ok")
+        (self.local/"a").write_text("edited")
+        sch.tick(now=329)
+        self.assertEqual((self.phone/"a").read_text(),"phone")
+        sch.tick(now=330)
+        self.assertEqual((self.phone/"a").read_text(),"edited")
+        p.set_background(config,False)
+        (self.local/"a").write_text("after disable")
+        self.assertFalse(sch.tick(now=450))
+        self.assertEqual((self.phone/"a").read_text(),"edited")
+    def test_background_resolves_subfolder_and_pair_lock(self):
+        sub=self.phone/"nested";sub.mkdir();(sub/"phone").write_text("remote")
+        config=p.remember_pair("peer","share",["Test","nested"],self.local)
+        p.set_background(config,True)
+        with open(config.with_suffix(".sync.lock"),"a") as f:
+            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            sch=p.SyncScheduler();sch.tick(now=0)
+            self.assertFalse((self.local/"phone").exists())
+            self.assertEqual(p.read_json(p.pair_status(config))["state"],"waiting")
+        sch.tick(now=30)
+        self.assertEqual((self.local/"phone").read_text(),"remote")
+        other=self.base/"other";other.mkdir()
+        p.remember_pair("peer","share",["Test","nested"],other)
+        self.assertFalse(p.read_json(config)["background"])
+    def test_background_toggle_service_contract(self):
+        config=p.remember_pair("peer","share",["Test"],self.local)
+        other=p.remember_pair("peer","share",["Other"],self.local)
+        calls=[];old=p.service_command;p.service_command=calls.append
+        try:
+            p.toggle_background(config,True);p.toggle_background(other,True)
+            self.assertEqual(calls,[True,True])
+            p.toggle_background(config,False);self.assertEqual(calls,[True,True])
+            p.toggle_background(other,False);self.assertEqual(calls,[True,True,False])
+            p.toggle_background(config,True);p.stop_all_background()
+            self.assertEqual(calls[-2:],[True,False])
+            self.assertFalse(any(row["background"] for _,row in p.saved_pairs()))
+        finally:p.service_command=old
+    def test_disable_during_scan_prevents_publication(self):
+        config=p.remember_pair("peer","share",["Test"],self.local)
+        p.set_background(config,True)
+        (self.phone/"a").write_text("phone")
+        original=p.request
+        def stop_on_hash(op,*args,**kw):
+            result=original(op,*args,**kw)
+            if op=="hash":p.set_background(config,False)
+            return result
+        p.request=stop_on_hash
+        try:
+            with self.assertRaises(p.SyncCancelled):p.run_saved_pair(config,p.read_json(config))
+        finally:p.request=original
+        self.assertFalse((self.local/"a").exists())
     def test_interrupted_download(self):
         (self.phone/"broken").write_bytes(b"long payload");self.cut=True
         with self.assertRaises(RuntimeError):self.run_sync()

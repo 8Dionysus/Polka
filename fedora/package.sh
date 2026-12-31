@@ -13,6 +13,6 @@ mkdir "$tmp/$name"
 install -m755 "$1" "$here/polka-desktop" "$here/install.sh" "$tmp/$name/"
 # Normalize the binary's name for the desktop entry and installer.
 test "$(basename "$1")" = polka || mv "$tmp/$name/$(basename "$1")" "$tmp/$name/polka"
-install -m644 "$here/polka.desktop" "$here/polka.svg" "$tmp/$name/"
+install -m644 "$here/polka.desktop" "$here/polka.svg" "$here/polka-sync.service" "$tmp/$name/"
 tar -C "$tmp" -czf "$out/$name.tar.gz" "$name"
 printf '%s\n' "$out/$name.tar.gz"

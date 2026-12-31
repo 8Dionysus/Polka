@@ -23,6 +23,11 @@ UMask=0077
 WantedBy=default.target
 UNIT
 fi
+# Install the opt-in unit without starting or enabling it. The Pairs UI controls it.
+sync_unit="$HOME/.config/systemd/user/polka-sync.service"
+mkdir -p "$(dirname "$sync_unit")"
+sed 's@ExecStart=/usr/bin/polka-desktop @ExecStart=%h/.local/bin/polka-desktop @' "$here/polka-sync.service" > "$sync_unit"
+chmod 644 "$sync_unit"
 systemctl --user daemon-reload
 systemctl --user enable polka.service
 systemctl --user restart polka.service

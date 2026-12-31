@@ -15,13 +15,14 @@ Requires:       systemd
 
 %description
 Direct mutually authenticated sharing between Fedora and Android,
-with a native desktop reader for live phone folders.
+with a native desktop reader for live phone folders and opt-in synchronization.
 
 %install
 install -Dm755 "%{bundle}/polka" "%{buildroot}%{_bindir}/polka"
 install -Dm755 "%{bundle}/polka-desktop" "%{buildroot}%{_bindir}/polka-desktop"
 install -Dm644 "%{bundle}/polka.desktop" "%{buildroot}%{_datadir}/applications/work.maister.polka.desktop"
 install -Dm644 "%{bundle}/polka.svg" "%{buildroot}%{_datadir}/icons/hicolor/scalable/apps/polka.svg"
+install -Dm644 "%{bundle}/polka-sync.service" "%{buildroot}%{_prefix}/lib/systemd/user/polka-sync.service"
 install -Dm644 "%{bundle}/polka.service" "%{buildroot}%{_prefix}/lib/systemd/user/polka.service"
 
 %files
@@ -30,3 +31,4 @@ install -Dm644 "%{bundle}/polka.service" "%{buildroot}%{_prefix}/lib/systemd/use
 %{_datadir}/applications/work.maister.polka.desktop
 %{_datadir}/icons/hicolor/scalable/apps/polka.svg
 %{_prefix}/lib/systemd/user/polka.service
+%{_prefix}/lib/systemd/user/polka-sync.service
