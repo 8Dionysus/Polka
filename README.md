@@ -25,6 +25,8 @@ A native file browser for accessing and organizing files on a Linux computer ove
 
 ## Getting started
 
+[Download Polka 2.3 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.3): Android ARM64 APK and Linux x86-64 host binary (glibc 2.39+). The preview is built and signed; complete phone-to-host testing of this version is pending.
+
 Android 14+; Linux with a recent Rust toolchain and C/C++ build tools (including CMake). To build the host:
 
 ```sh
