@@ -15,3 +15,6 @@
 ключ/
 
 /release-assets/
+
+/fedora/__pycache__/
+/remote-verification/

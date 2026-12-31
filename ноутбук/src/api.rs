@@ -31,6 +31,7 @@ pub struct App {
     pub shelf: RwLock<Arc<Shelf>>,
     pub devices: RwLock<Devices>,
     pub thumbs: Arc<Thumbs>,
+    pub reverse: crate::reverse::Reverse,
 }
 type S = State<Arc<App>>;
 
@@ -68,6 +69,9 @@ async fn disk<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/v1/reverse/poll", get(crate::reverse::poll))
+        .route("/v1/reverse/answer", post(crate::reverse::answer))
+        .route("/v1/reverse/stop", post(crate::reverse::stop))
         .route("/v1/roots", get(roots))
         .route("/v1/list", get(list))
         .route("/v1/find", get(find))

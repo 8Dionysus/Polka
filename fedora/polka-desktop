@@ -1,0 +1,124 @@
+#!/usr/bin/python3
+"""Native GTK4 reader for a live phone share. No network listener in the GUI."""
+import json, os, socket, tempfile, threading, subprocess, pathlib, shutil
+import gi
+gi.require_version("Gtk","4.0")
+from gi.repository import Gtk, Gio, GLib, Pango
+
+def request(op, peer="", node="", destination=None, size=None):
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(45)
+        conn.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"],"polka-reverse.sock"))
+        conn.sendall(json.dumps(dict(op=op,peer=peer,node=node)).encode()+b"\n")
+        with conn.makefile("rb") as data:
+            if data.read(1)!=b"1":
+                raise RuntimeError(data.read(8192).decode(errors="replace") or "Phone disconnected")
+            if destination is None:
+                contents=data.read(8*1024*1024+1)
+                if len(contents)>8*1024*1024: raise RuntimeError("Listing too large")
+                return json.loads(contents)
+            got=0
+            with open(destination,"wb") as f:
+                while chunk:=data.read(256*1024):
+                    f.write(chunk);got+=len(chunk)
+                    if got>size: raise RuntimeError("File changed during transfer")
+                f.flush();os.fsync(f.fileno())
+            if got!=size: raise RuntimeError("Incomplete transfer")
+
+def download(peer,e):
+    if e["size"]<0: raise RuntimeError("File size unknown")
+    name=e["name"]
+    if not name or name in (".","..") or "/" in name or "\x00" in name: raise RuntimeError("Invalid filename")
+    base=pathlib.Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or pathlib.Path.home()/"Downloads")/"Polka"
+    base.mkdir(parents=True,exist_ok=True)
+    fd,part=tempfile.mkstemp(prefix=".polka-",dir=base);os.close(fd)
+    try:
+        request("file",peer,e["id"],part,e["size"])
+        for i in range(10000):
+            final=base/(name if not i else f"{pathlib.Path(name).stem} ({i}){pathlib.Path(name).suffix}")
+            try: os.link(part,final);return final
+            except FileExistsError: continue
+        raise RuntimeError("Too many files with the same name")
+    finally: os.unlink(part)
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app,title="Polka")
+        self.set_default_size(780,540)
+        self.peer=None;self.stack=[];self.busy=False;self.entries=None
+        hb=Gtk.HeaderBar();self.set_titlebar(hb)
+        self.back=Gtk.Button.new_from_icon_name("go-previous-symbolic");self.back.set_tooltip_text("Back");self.back.connect("clicked",self.go_back);hb.pack_start(self.back)
+        refresh=Gtk.Button.new_from_icon_name("view-refresh-symbolic");refresh.set_tooltip_text("Refresh");refresh.connect("clicked",lambda *_:self.refresh());hb.pack_end(refresh)
+        pair=Gtk.Button(label="Pair");pair.connect("clicked",self.pair);hb.pack_end(pair)
+        body=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12);body.set_margin_top(16);body.set_margin_bottom(16);body.set_margin_start(20);body.set_margin_end(20);self.set_child(body)
+        self.title=Gtk.Label(label="Phone shares",xalign=0);self.title.add_css_class("title-1");body.append(self.title)
+        self.status=Gtk.Label(label="Select a folder in Polka on Android.",xalign=0,wrap=True);self.status.add_css_class("dim-label");body.append(self.status)
+        self.list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE);self.list.add_css_class("boxed-list");self.list.set_activate_on_single_click(True);self.list.connect("row-activated",lambda _,row:self.activate(row.entry))
+        scroll=Gtk.ScrolledWindow(vexpand=True);scroll.set_child(self.list);body.append(scroll)
+        self.refresh();GLib.timeout_add_seconds(4,self.tick)
+    def tick(self):
+        if not self.busy:self.refresh()
+        return True
+    def async_job(self,fn,done):
+        if self.busy:return
+        self.busy=True;self.back.set_sensitive(False)
+        def worker():
+            try:r=fn();GLib.idle_add(finish,r,None)
+            except Exception as ex:GLib.idle_add(finish,None,str(ex))
+        def finish(r,err):
+            self.busy=False;self.back.set_sensitive(bool(self.peer))
+            if err:self.status.set_text(err)
+            else:done(r)
+            return False
+        threading.Thread(target=worker,daemon=True).start()
+    def refresh(self):
+        self.async_job(lambda:request("list",self.peer,self.stack[-1][0]) if self.peer else request("devices"),self.show)
+    def go_back(self,*_):
+        if self.busy:return
+        if len(self.stack)>1:self.stack.pop()
+        else:self.peer=None;self.stack.clear()
+        self.entries=None;self.refresh()
+    def pair(self,*_):
+        # Open a terminal with the site's existing pairing command.
+        cmd=[str(pathlib.Path(__file__).parent/"polka"),"телефон"]
+        for terminal,args in [("kgx",["--"]),("gnome-terminal",["--"]),("konsole",["--hold","-e"]),("xterm",["-hold","-e"])]:
+            if shutil.which(terminal):
+                subprocess.Popen([terminal,*args,"sh","-c",' "$1" телефон; printf "\\nPress Enter to close"; read -r _',"sh",cmd[0]]);return
+        self.status.set_text("Run polka телефон in a terminal to pair.")
+    def show(self,entries):
+        self.title.set_text(" / ".join(n for _,n in self.stack) if self.peer else "Phone shares")
+        self.status.set_text(f"{len(entries)} items · live" if entries else ("Folder is empty" if self.peer else "Choose a folder on Android: Phone → laptop."))
+        if entries==self.entries:return
+        self.entries=entries
+        while row:=self.list.get_first_child():self.list.remove(row)
+        for e in sorted(entries,key=lambda x:(not x.get("dir",True),x.get("name","").casefold())):
+            row=Gtk.ListBoxRow();row.set_activatable(True);row.entry=e
+            line=Gtk.Box(spacing=12);line.set_margin_top(8);line.set_margin_bottom(8);line.set_margin_start(12);line.set_margin_end(12);row.set_child(line)
+            line.append(Gtk.Image.new_from_icon_name("folder-symbolic" if e.get("dir",True) else "text-x-generic-symbolic"))
+            text=Gtk.Label(label=e.get("name","Android"),xalign=0,hexpand=True);text.set_ellipsize(Pango.EllipsizeMode.END);line.append(text)
+            label=e.get("label","") if not self.peer else ("" if e["dir"] else f'{e["size"]:,} B')
+            detail=Gtk.Label(label=label);detail.add_css_class("dim-label");line.append(detail)
+            button=Gtk.Button.new_from_icon_name("go-next-symbolic" if e.get("dir",True) else "document-save-symbolic");line.append(button)
+            button.set_tooltip_text("Open folder" if e.get("dir",True) else "Save to Downloads/Polka")
+            button.connect("clicked",lambda _,entry=e:self.activate(entry))
+            self.list.append(row)
+    def activate(self,e):
+        if self.busy:return
+        if not self.peer:self.peer=e["peer"];self.stack=[("root",e["label"])]
+        elif e["dir"]:self.stack.append((e["id"],e["name"]))
+        else:
+            self.status.set_text("Receiving "+e["name"]+"…")
+            self.async_job(lambda:download(self.peer,e),lambda p:self.status.set_text("Saved: "+str(p)));return
+        self.entries=None;self.refresh()
+
+class App(Gtk.Application):
+    def __init__(self):super().__init__(application_id="work.maister.polka.desktop")
+    def do_activate(self):
+        if not self.get_active_window():
+            runtime=os.environ.get("XDG_RUNTIME_DIR","")
+            if runtime and not pathlib.Path(runtime,"polka-reverse.sock").exists():
+                # A fresh RPM install uses the packaged user unit; existing installs retain their own.
+                subprocess.Popen(["sh","-c","systemctl --user daemon-reload && systemctl --user start polka.service"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            Window(self).present()
+        else:self.get_active_window().present()
+if __name__=="__main__":App().run()

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Polka
+Comment=Browse files shared by your Android phone
+Exec=polka-desktop
+Icon=polka
+Terminal=false
+Categories=Utility;FileManager;

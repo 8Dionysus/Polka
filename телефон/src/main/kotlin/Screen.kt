@@ -179,6 +179,7 @@ private fun Home(b: Browser, scan: () -> Unit) {
             }
             Box(Modifier.offset(x = 12.dp)) { Press(Icons.scan, "Сканировать код ноутбука", t.soft, scan) }
         } }
+        item("phone-share", whole) { PhoneSharing() }
         items(main, { "m" + it.addr }) { p ->
             val (icon, kind) = look(p.role)
             Column(Modifier.animateItem().padding(bottom = 10.dp).fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(t.card).opens(p).padding(16.dp, 14.dp)) {

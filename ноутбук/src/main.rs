@@ -1,5 +1,5 @@
 //! Полка: папки ноутбука на телефоне.
-mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
+mod reverse; mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
 
 use anyhow::{Context, Result, bail};
 use config::{Config, Devices, Invite};
@@ -101,11 +101,13 @@ async fn serve() -> Result<()> {
         shelf: RwLock::new(Arc::new(shelf::Shelf::new(&cfg))),
         devices: RwLock::new(Devices::load()),
         thumbs: Default::default(),
+        reverse: Default::default(),
     });
     let acceptor = tokio_rustls::TlsAcceptor::from(id.server_config()?);
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port))).await
         .with_context(|| format!("порт {} занят", cfg.port))?;
     let router = api::router(app.clone());
+    reverse::start(app.clone()).await?;
     println!("Полка работает: порт {}, папок {}", cfg.port, cfg.folders.len());
 
     // Телефон находит ноутбук по этому объявлению, даже если роутер сменил адрес.
