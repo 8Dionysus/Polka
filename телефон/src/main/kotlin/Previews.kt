@@ -53,6 +53,7 @@ private suspend fun prepare(
         val key = previewKey("$dir/${e.name}", e)
         if (clear) { cache.remove(key); continue }
         val bytes = cache.openSnapshot(key)?.use { it.data.toFile().length() } ?: 0
+        AppMetrics.cache(bytes > 0)
         if (bytes > 0) count = count.add(bytes, block)
         else missing.add(e)
     }

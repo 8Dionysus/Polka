@@ -1,0 +1,68 @@
+{
+  "scope": "Fedora host + local TLS loopback; not mobile Wi-Fi",
+  "fixture_files": 1002,
+  "machine": "x86_64",
+  "os": "Fedora Linux 45 (Workstation Edition)",
+  "binary_bytes": 23416144,
+  "idle_rss_bytes": 14741504,
+  "first_roots_ms": 65.461,
+  "list": {
+    "p50_ms": 5.283,
+    "p95_ms": 8.741,
+    "p99_ms": 23.97,
+    "n": 200
+  },
+  "find": {
+    "p50_ms": 11.699,
+    "p95_ms": 26.375,
+    "p99_ms": 29.832,
+    "n": 200
+  },
+  "thumbnail_cold_ms": 193.684,
+  "thumbnail_cached": {
+    "p50_ms": 0.372,
+    "p95_ms": 1.048,
+    "p99_ms": 1.684,
+    "n": 200
+  },
+  "transfer_32MiB_MB_s": [
+    486.26,
+    599.73,
+    648.09
+  ],
+  "post_load_rss_bytes": 30806016,
+  "server_latency_us": {
+    "find": {
+      "n": 205,
+      "total": 205,
+      "p50_us": 10759,
+      "p95_us": 25395,
+      "p99_us": 32909
+    },
+    "list": {
+      "n": 205,
+      "total": 205,
+      "p50_us": 3650,
+      "p95_us": 6628,
+      "p99_us": 23246
+    },
+    "roots": {
+      "n": 1,
+      "total": 1,
+      "p50_us": 14034,
+      "p95_us": 14034,
+      "p99_us": 14034
+    },
+    "thumb": {
+      "n": 201,
+      "total": 201,
+      "p50_us": 126,
+      "p95_us": 526,
+      "p99_us": 1101
+    }
+  },
+  "cache": {
+    "hits": 200,
+    "misses": 1
+  }
+}

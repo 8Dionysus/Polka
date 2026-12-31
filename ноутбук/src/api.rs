@@ -32,6 +32,7 @@ pub struct App {
     pub devices: RwLock<Devices>,
     pub thumbs: Arc<Thumbs>,
     pub reverse: crate::reverse::Reverse,
+    pub metrics: abyss_metrics::Metrics,
 }
 type S = State<Arc<App>>;
 
@@ -73,6 +74,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/reverse/answer", post(crate::reverse::answer))
         .route("/v1/reverse/stop", post(crate::reverse::stop))
         .route("/v1/roots", get(roots))
+        .route("/v1/metrics", get(metrics))
         .route("/v1/list", get(list))
         .route("/v1/find", get(find))
         .route("/v1/thumb", get(thumb))
@@ -86,7 +88,12 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 async fn known(State(app): S, Extension(peer): Extension<Peer>, req: Request, next: Next) -> Response {
-    if app.devices.read().unwrap().knows(&peer.0) { return next.run(req).await }
+    if app.devices.read().unwrap().knows(&peer.0) {
+        let op = match req.uri().path() { "/v1/roots"=>Some("roots"), "/v1/list"=>Some("list"), "/v1/find"=>Some("find"), "/v1/thumb"=>Some("thumb"), _=>None };
+        let start=std::time::Instant::now();let r=next.run(req).await;
+        if let Some(op)=op.filter(|_|r.status().is_success() || r.status()==StatusCode::NOT_FOUND){app.metrics.observe(op,start.elapsed());}
+        return r
+    }
     (StatusCode::UNAUTHORIZED, "Этот телефон ноутбуку не знаком").into_response()
 }
 
@@ -104,6 +111,11 @@ async fn pair(State(app): S, Extension(peer): Extension<Peer>, Query(q): Query<P
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+async fn metrics(State(app): S) -> Response {
+    let values=disk(move ||app.metrics.snapshot(&crate::config::home())).await;
+    ([(header::CONTENT_TYPE,"application/json"),(header::CACHE_CONTROL,"no-store")],serde_json::to_vec(&values).unwrap()).into_response()
 }
 
 async fn roots(State(app): S) -> Response {
@@ -148,7 +160,7 @@ async fn thumb(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
         Ok((fd, meta))
     }).await?;
     let mime = if a.s == 320 { "image/webp" } else { "image/jpeg" };
-    let preview = app.thumbs.get(fd_path(&fd), &name, &meta, a.s).await;
+    let preview = app.thumbs.get(fd_path(&fd), &name, &meta, a.s, &app.metrics).await;
     drop(fd);
     Ok(match preview {
         // Время файла стоит в самом адресе запроса, поэтому ответ не устаревает.

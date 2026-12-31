@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "abyss-metrics"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1132,6 +1140,7 @@ dependencies = [
 name = "polka"
 version = "0.1.0"
 dependencies = [
+ "abyss-metrics",
  "anyhow",
  "aws-lc-rs",
  "axum",

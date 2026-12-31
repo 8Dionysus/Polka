@@ -102,6 +102,7 @@ async fn serve() -> Result<()> {
         devices: RwLock::new(Devices::load()),
         thumbs: Default::default(),
         reverse: Default::default(),
+        metrics: Default::default(),
     });
     let acceptor = tokio_rustls::TlsAcceptor::from(id.server_config()?);
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port))).await

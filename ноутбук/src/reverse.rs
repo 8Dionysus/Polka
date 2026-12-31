@@ -86,6 +86,10 @@ async fn handle(app:Arc<App>,mut s:UnixStream)->anyhow::Result<()>{
         Ok::<_,std::io::Error>(())
     }).await??;
     let q:Local=serde_json::from_slice(&request)?;
+    if q.op=="metrics" {
+        let values=tokio::task::spawn_blocking(move||app.metrics.snapshot(&crate::config::home())).await?;
+        s.write_all(b"1").await?;s.write_all(&serde_json::to_vec(&values)?).await?;return Ok(())
+    }
     if q.op=="devices" {
         let rows={
             let phones=app.reverse.0.lock().unwrap();

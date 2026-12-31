@@ -18,3 +18,5 @@
 
 /fedora/__pycache__/
 /remote-verification/
+/metrics/target/
+/metrics/Cargo.lock

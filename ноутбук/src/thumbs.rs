@@ -20,16 +20,17 @@ impl Default for Thumbs {
 
 impl Thumbs {
     /// `source` — уже открытый файл, `/proc/self/fd/N`: повторно путь не ищем.
-    pub async fn get(self: &Arc<Self>, source: PathBuf, name: &str, meta: &fs::Metadata, px: u32) -> Option<Vec<u8>> {
+    pub async fn get(self: &Arc<Self>, source: PathBuf, name: &str, meta: &fs::Metadata, px: u32, metrics: &abyss_metrics::Metrics) -> Option<Vec<u8>> {
         let kind = Kind::of(name);
         if !matches!(kind, Kind::Image | Kind::Video | Kind::Audio | Kind::Pdf) { return None }
         let px = match px { 320 => 320, 0..=384 => 384, _ => 1600 };
         let key = blake3::hash(format!("2:{}:{}:{}:{}:{px}", meta.dev(), meta.ino(), meta.size(), meta.mtime_nsec() as i128 + meta.mtime() as i128 * 1_000_000_000).as_bytes());
         let hex = key.to_hex();
         let file = cache_dir().join("thumbs").join(&hex[..2]).join(&hex[2..]);
-        if let Ok(b) = tokio::fs::read(&file).await { return (!b.is_empty()).then_some(b) }
+        if let Ok(b) = tokio::fs::read(&file).await { metrics.cache(true); return (!b.is_empty()).then_some(b) }
         let _lane = self.lanes[key.as_bytes()[0] as usize % 64].lock().await;
-        if let Ok(b) = tokio::fs::read(&file).await { return (!b.is_empty()).then_some(b) }
+        if let Ok(b) = tokio::fs::read(&file).await { metrics.cache(true); return (!b.is_empty()).then_some(b) }
+        metrics.cache(false);
         let _slot = self.slots.acquire().await.ok()?;
         let ext = name.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default();
         tokio::task::spawn_blocking(move || {

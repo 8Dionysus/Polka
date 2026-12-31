@@ -50,6 +50,7 @@ class Window(Gtk.ApplicationWindow):
         self.back=Gtk.Button.new_from_icon_name("go-previous-symbolic");self.back.set_tooltip_text("Back");self.back.connect("clicked",self.go_back);hb.pack_start(self.back)
         refresh=Gtk.Button.new_from_icon_name("view-refresh-symbolic");refresh.set_tooltip_text("Refresh");refresh.connect("clicked",lambda *_:self.refresh());hb.pack_end(refresh)
         pair=Gtk.Button(label="Pair");pair.connect("clicked",self.pair);hb.pack_end(pair)
+        metrics=Gtk.Button.new_from_icon_name("utilities-system-monitor-symbolic");metrics.set_tooltip_text("System metrics");metrics.connect("clicked",lambda *_:MetricsWindow(self).present());hb.pack_end(metrics)
         body=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12);body.set_margin_top(16);body.set_margin_bottom(16);body.set_margin_start(20);body.set_margin_end(20);self.set_child(body)
         self.title=Gtk.Label(label="Phone shares",xalign=0);self.title.add_css_class("title-1");body.append(self.title)
         self.status=Gtk.Label(label="Select a folder in Polka on Android.",xalign=0,wrap=True);self.status.add_css_class("dim-label");body.append(self.status)
@@ -110,6 +111,54 @@ class Window(Gtk.ApplicationWindow):
             self.status.set_text("Receiving "+e["name"]+"…")
             self.async_job(lambda:download(self.peer,e),lambda p:self.status.set_text("Saved: "+str(p)));return
         self.entries=None;self.refresh()
+
+def fmt_bytes(value):
+    if value is None:return "—"
+    n=float(value)
+    for unit in ("B","KB","MB","GB","TB"):
+        if n<1000 or unit=="TB":return f"{n:.1f} {unit}"
+        n/=1000
+
+class MetricsWindow(Gtk.Window):
+    def __init__(self,parent):
+        super().__init__(title="Polka · System metrics",transient_for=parent)
+        self.set_default_size(460,440);self.busy=False;self.closed=False
+        box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12)
+        box.set_margin_top(20);box.set_margin_bottom(20);box.set_margin_start(24);box.set_margin_end(24)
+        self.set_child(box)
+        title=Gtk.Label(label="System metrics",xalign=0);title.add_css_class("title-1");box.append(title)
+        self.body=Gtk.Label(label="Collecting first sample…",xalign=0,wrap=True,selectable=True);box.append(self.body)
+        self.detail=Gtk.Label(label="Host counters · last 256 successful operations · current process. Network includes non-loopback interface counters; cached thumbnail responses include negative entries.",xalign=0,wrap=True);self.detail.add_css_class("dim-label");box.append(self.detail)
+        self.timer=GLib.timeout_add_seconds(2,self.refresh)
+        self.connect("close-request",self.close_dialog)
+        self.refresh()
+    def close_dialog(self,*_):
+        self.closed=True;GLib.source_remove(self.timer);return False
+    def refresh(self):
+        if self.closed:return False
+        if self.busy:return True
+        self.busy=True
+        def work():
+            try:
+                d=request("metrics");v=d["system"]
+                cpu="—" if v["cpu_pct"] is None else f'{v["cpu_pct"]:.1f}%'
+                lines=[f'CPU · system  {cpu}',f'RAM available  {fmt_bytes(v["ram_available"])} / {fmt_bytes(v["ram_total"])}',
+                       f'Polka RSS  {fmt_bytes(v["process_rss"])}',f'Disk available  {fmt_bytes(v["disk_available"])} / {fmt_bytes(v["disk_total"])}',
+                       f'Network  ↓ {fmt_bytes(v["rx_bps"])}/s   ↑ {fmt_bytes(v["tx_bps"])}/s']
+                hit,miss=d["cache_hits"],d["cache_misses"]
+                lines.append(f'Thumbnail cache  {hit}/{hit+miss} hits'+(f' ({hit/(hit+miss)*100:.0f}%)' if hit+miss else ""))
+                lines.append("\nLatency  p50 / p95 / p99  ·  milliseconds")
+                for op,q in sorted(d["latency"].items()):
+                    lines.append(f'{op}:  {q["p50_us"]/1000:.1f} / {q["p95_us"]/1000:.1f} / {q["p99_us"]/1000:.1f}  ·  n={q["n"]}')
+                if not d["latency"]:lines.append("No observations yet")
+                text="\n".join(lines)
+            except Exception as exc:text=str(exc)
+            GLib.idle_add(done,text)
+        def done(text):
+            self.busy=False
+            if not self.closed:self.body.set_text(text)
+            return False
+        threading.Thread(target=work,daemon=True).start();return True
 
 class App(Gtk.Application):
     def __init__(self):super().__init__(application_id="work.maister.polka.desktop")

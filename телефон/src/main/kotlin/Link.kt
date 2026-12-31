@@ -164,8 +164,11 @@ object Link {
     }
 
     private suspend inline fun <reified T> get(url: HttpUrl): T {
+        val started = android.os.SystemClock.elapsedRealtimeNanos()
         val r = ask(quick, Request(url))
-        return withContext(Dispatchers.IO) { ProtoBuf.decodeFromByteArray<T>(r.use { it.body.bytes() }) }
+        val result = withContext(Dispatchers.IO) { ProtoBuf.decodeFromByteArray<T>(r.use { it.body.bytes() }) }
+        AppMetrics.observe(url.pathSegments.last(), started)
+        return result
     }
 
     suspend fun roots(): Roots {

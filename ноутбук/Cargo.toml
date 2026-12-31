@@ -5,6 +5,7 @@ edition = "2024"
 description = "Полка: папки ноутбука на телефоне"
 
 [dependencies]
+abyss-metrics = { path = "../metrics" }
 anyhow = "1"
 aws-lc-rs = "1"
 axum = { version = "0.8", default-features = false, features = ["query"] }

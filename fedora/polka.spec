@@ -1,5 +1,5 @@
 Name:           polka
-Version:        2.4
+Version:        2.5
 Release:        1%{?dist}
 Summary:        Direct Linux and Android file sharing
 License:        LicenseRef-Unspecified
