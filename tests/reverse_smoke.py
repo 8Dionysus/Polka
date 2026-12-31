@@ -31,10 +31,11 @@ with tempfile.TemporaryDirectory(prefix="polka-qa-") as tmp:
                 c.request(method,"/v1/reverse/"+path,body=body)
                 r=c.getresponse();return r.status,r.read()
             finally:c.close()
-        def local(op, node="root"):
+        def local(op, node="root", data=None, **kw):
             with socket.socket(socket.AF_UNIX) as s:
-                s.settimeout(40);s.connect(str(p/"polka-reverse.sock"))
-                s.sendall(json.dumps(dict(op=op,peer=fp,node=node)).encode()+b"\n")
+                s.settimeout(650 if op=="upload" else 40);s.connect(str(p/"polka-reverse.sock"))
+                s.sendall(json.dumps(dict(op=op,peer=fp,node=node,**kw)).encode()+b"\n")
+                if data is not None:s.sendall(data);s.shutdown(socket.SHUT_WR)
                 with s.makefile("rb") as f:return f.read(1),f.read()
         assert phone("GET","poll?label=No",tag="stranger")[0]==401
         assert json.loads(local("devices")[1])==[]
@@ -53,10 +54,27 @@ with tempfile.TemporaryDirectory(prefix="polka-qa-") as tmp:
             roundtrip("list","root",listing)
             roundtrip("file","f",SAMPLE)
             roundtrip("list","root",b"[]")
+            assert local("upload",data=b"",name="denied",size=0)[0]==b"0"
+            poll=pool.submit(phone,"GET","poll?label=Documents&writable=true&share=abc")
+            for _ in range(100):
+                if json.loads(local("devices")[1])[0].get("writable"):break
+                time.sleep(.05)
+            req=pool.submit(local,"upload","root",data=SAMPLE,name="uploaded.bin",size=len(SAMPLE),hash=hashlib.sha256(SAMPLE).hexdigest(),share="abc")
+            code,data=poll.result();assert code==200,(code,data)
+            job=json.loads(data);assert job["op"]=="upload" and job["size"]==len(SAMPLE)
+            payload="payload?"+urllib.parse.urlencode(dict(id=job["id"]))
+            assert phone("GET",payload,tag="stranger")[0]==401
+            assert phone("GET",payload)==(200,SAMPLE)
+            assert phone("GET",payload)[0]==404
+            result=b'{"name":"uploaded.bin"}'
+            assert phone("POST","answer?"+urllib.parse.urlencode(dict(id=job["id"],ok="true")),result)[0]==204
+            assert req.result()==(b"1",result)
+            assert local("list",share="another")[0]==b"0"
+
             assert phone("POST","stop",b"")[0]==204
             assert json.loads(local("devices")[1])==[]
             assert local("list")[0]==b"0"
         assert (p/"polka-reverse.sock").stat().st_mode & 0o777==0o600
-        print("PASS: unauthorized client, live list, exact 4.6 MB download, refresh, stop, private socket.")
+        print("PASS: unauthorized client, live list, exact 4.6 MB download, refresh, read-only rejection, exact TLS upload, unauthorized payload, stale share rejection, stop, private socket.")
     finally:
         proc.terminate();proc.wait(timeout=10)

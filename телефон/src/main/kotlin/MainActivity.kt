@@ -31,7 +31,7 @@ import kotlinx.coroutines.launch
 import okio.Path.Companion.toOkioPath
 
 class App : Application(), SingletonImageLoader.Factory {
-    override fun onCreate() { super.onCreate(); Link.start(this) }
+    override fun onCreate() { super.onCreate(); ReverseShareService.cleanup(this); Link.start(this) }
     override fun newImageLoader(context: coil3.PlatformContext) = ImageLoader.Builder(context)
         .components { add(OkHttpNetworkFetcherFactory(callFactory = { Link.quick })) }
         .memoryCache { MemoryCache.Builder().maxSizePercent(context, .25).build() }

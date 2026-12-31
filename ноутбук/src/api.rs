@@ -72,6 +72,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/reverse/poll", get(crate::reverse::poll))
         .route("/v1/reverse/answer", post(crate::reverse::answer))
+        .route("/v1/reverse/payload", get(crate::reverse::payload))
         .route("/v1/reverse/stop", post(crate::reverse::stop))
         .route("/v1/roots", get(roots))
         .route("/v1/metrics", get(metrics))

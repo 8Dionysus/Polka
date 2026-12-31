@@ -1,15 +1,24 @@
 #!/usr/bin/python3
 """Native GTK4 reader for a live phone share. No network listener in the GUI."""
-import json, os, socket, tempfile, threading, subprocess, pathlib, shutil
+import json, os, socket, tempfile, threading, subprocess, pathlib, shutil, hashlib, uuid, fcntl
 import gi
 gi.require_version("Gtk","4.0")
 from gi.repository import Gtk, Gio, GLib, Pango
 
-def request(op, peer="", node="", destination=None, size=None):
+def request(op, peer="", node="", destination=None, size=None, source=None, **fields):
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(45)
+        conn.settimeout(650 if op=="upload" else 190 if op=="hash" else 45)
         conn.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"],"polka-reverse.sock"))
-        conn.sendall(json.dumps(dict(op=op,peer=peer,node=node)).encode()+b"\n")
+        conn.sendall(json.dumps(dict(op=op,peer=peer,node=node,**fields,**({"size":size} if size is not None else {}))).encode()+b"\n")
+        if source is not None:
+            with open(source,"rb") as f:
+                remain=size
+                while remain:
+                    chunk=f.read(min(256*1024,remain))
+                    if not chunk:raise RuntimeError("Source changed during upload")
+                    conn.sendall(chunk);remain-=len(chunk)
+                if f.read(1):raise RuntimeError("Source grew during upload")
+            conn.shutdown(socket.SHUT_WR)
         with conn.makefile("rb") as data:
             if data.read(1)!=b"1":
                 raise RuntimeError(data.read(8192).decode(errors="replace") or "Phone disconnected")
@@ -25,7 +34,7 @@ def request(op, peer="", node="", destination=None, size=None):
                 f.flush();os.fsync(f.fileno())
             if got!=size: raise RuntimeError("Incomplete transfer")
 
-def download(peer,e):
+def download(peer,e,share=""):
     if e["size"]<0: raise RuntimeError("File size unknown")
     name=e["name"]
     if not name or name in (".","..") or "/" in name or "\x00" in name: raise RuntimeError("Invalid filename")
@@ -33,7 +42,7 @@ def download(peer,e):
     base.mkdir(parents=True,exist_ok=True)
     fd,part=tempfile.mkstemp(prefix=".polka-",dir=base);os.close(fd)
     try:
-        request("file",peer,e["id"],part,e["size"])
+        request("file",peer,e["id"],part,e["size"],share=share)
         for i in range(10000):
             final=base/(name if not i else f"{pathlib.Path(name).stem} ({i}){pathlib.Path(name).suffix}")
             try: os.link(part,final);return final
@@ -41,16 +50,155 @@ def download(peer,e):
         raise RuntimeError("Too many files with the same name")
     finally: os.unlink(part)
 
+def digest(p):
+    with open(p,"rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+
+def valid_name(name):
+    if not name or name in (".","..") or "/" in name or "\x00" in name:raise RuntimeError("Invalid filename")
+    return name
+
+def upload(peer,node,path,name=None,expected="",share=""):
+    p=pathlib.Path(path)
+    if not p.is_file() or p.is_symlink():raise RuntimeError("Choose a regular file")
+    return request("upload",peer,node,source=p,size=p.stat().st_size,name=valid_name(name or p.name),hash=digest(p),expected=expected,share=share)
+
+def internal(name):
+    return name.startswith(".polka-part-") or ".polka-previous-" in name or ".polka-conflict-" in name
+
+def state_dir():
+    d=pathlib.Path(os.environ.get("XDG_STATE_HOME",pathlib.Path.home()/".local/state"))/"polka"/"sync"
+    d.mkdir(mode=0o700,parents=True,exist_ok=True);return d
+
+def local_scan(root):
+    files={};dirs={()}
+    def scan(d,rel):
+        if len(rel)>128:raise RuntimeError("Directory tree too deep")
+        for p in d.iterdir():
+            if internal(p.name) or p.is_symlink():continue
+            key=rel+(valid_name(p.name),)
+            if p.is_dir():dirs.add(key);scan(p,key)
+            elif p.is_file():files[key]=digest(p)
+    scan(root,());return files,dirs
+
+def remote_scan(peer,node,share):
+    files={};dirs={():node};seen={node}
+    def scan(parent,rel):
+        if len(rel)>128:raise RuntimeError("Phone directory tree too deep")
+        for e in request("list",peer,parent,share=share):
+            name=valid_name(e["name"])
+            if internal(name):continue
+            key=rel+(name,)
+            if key in files or key in dirs:raise RuntimeError("Duplicate name: "+"/".join(key))
+            if e["dir"]:
+                if e["id"] in seen:raise RuntimeError("Repeated phone directory")
+                seen.add(e["id"]);dirs[key]=e["id"];scan(e["id"],key)
+            else:files[key]=(request("hash",peer,e["id"],share=share)["hash"],e)
+    scan(node,());return files,dirs
+
+def local_path(root,components):
+    p=root
+    for component in components:
+        p=p/valid_name(component)
+        if p.is_symlink():raise RuntimeError("Destination is a symbolic link")
+    return p
+
+def pull_to(peer,e,dest,want,expected=None,share=""):
+    dest=pathlib.Path(dest)
+    if dest.is_symlink():raise RuntimeError("Destination is a symbolic link")
+    fd,part=tempfile.mkstemp(prefix=".polka-part-",dir=dest.parent);os.close(fd)
+    try:
+        request("file",peer,e["id"],part,e["size"],share=share)
+        if digest(part)!=want:raise RuntimeError("Source changed during download")
+        if expected is None:
+            os.link(part,dest)
+        else:
+            if not dest.is_file() or digest(dest)!=expected:raise RuntimeError("Destination changed")
+            backup=dest.with_name(dest.name+".polka-previous-"+uuid.uuid4().hex[:8])
+            with open(dest,"rb") as src,open(backup,"xb") as out:
+                shutil.copyfileobj(src,out);out.flush();os.fsync(out.fileno())
+            if digest(backup)!=expected or digest(dest)!=expected:raise RuntimeError("Destination changed; backup preserved")
+            os.replace(part,dest)
+        fd=os.open(dest.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+    finally:pathlib.Path(part).unlink(missing_ok=True)
+
+def pair_config(peer,share,remote_path):
+    key=hashlib.sha256(json.dumps([peer,share,remote_path]).encode()).hexdigest()
+    return state_dir()/(key+".pair.json")
+
+def remember_pair(peer,share,remote_path,root):
+    target=pair_config(peer,share,remote_path)
+    fd,tmp=tempfile.mkstemp(prefix=".pair-",dir=target.parent)
+    try:
+        with os.fdopen(fd,"w") as f:json.dump({"local":str(pathlib.Path(root).resolve())},f);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,target)
+    finally:pathlib.Path(tmp).unlink(missing_ok=True)
+
+def sync_pair(peer,node,share,remote_path,root):
+    """One pass; manifest stores observed *both* sides after success.
+    Deletions are repaired rather than propagated. Both-changed keeps both originals.
+    """
+    root=pathlib.Path(root).resolve(strict=True)
+    if not root.is_dir() or not share:raise RuntimeError("Select a writable share and a directory")
+    key=hashlib.sha256(json.dumps([peer,share,remote_path,str(root)]).encode()).hexdigest()
+    state=state_dir()/(key+".json")
+    with open(state.with_suffix(".lock"),"a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        old=json.loads(state.read_text()) if state.exists() else {}
+        left,ldirs=local_scan(root);right,rdirs=remote_scan(peer,node,share)
+        if (ldirs & right.keys()) or (rdirs.keys() & left.keys()):raise RuntimeError("Folder/file name collision; nothing changed")
+        for d in sorted(ldirs|rdirs.keys(),key=lambda p:(len(p),p)):
+            if d not in ldirs:
+                path=local_path(root,d);path.mkdir();ldirs.add(d)
+            if d not in rdirs:
+                rdirs[d]=request("mkdir",peer,rdirs[d[:-1]],name=d[-1],share=share)["id"]
+        stats={"sent":0,"received":0,"conflicts":0,"unchanged":0}
+        baseline={}
+        for k in sorted(left.keys()|right.keys()):
+            l=left.get(k);r,e=right.get(k,(None,None));path=local_path(root,k);parent=rdirs[k[:-1]]
+            existing=old.get("/".join(k),[None,None])
+            if l==r:stats["unchanged"]+=1
+            elif l is None:
+                pull_to(peer,e,path,r,share=share);l=r;stats["received"]+=1
+            elif r is None:
+                upload(peer,parent,path,share=share);r=l;stats["sent"]+=1
+            elif [l,r]==existing:
+                stats["unchanged"]+=1
+            elif existing[0]==l and existing[1]!=r:
+                pull_to(peer,e,path,r,l,share);l=r;stats["received"]+=1
+            elif existing[1]==r and existing[0]!=l:
+                upload(peer,parent,path,expected=r,share=share);r=l;stats["sent"]+=1
+            else:
+                localcopy=path.with_name(path.name+".polka-conflict-phone-"+r[:12])
+                if not localcopy.exists():pull_to(peer,e,localcopy,r,share=share)
+                elif localcopy.is_symlink() or digest(localcopy)!=r:raise RuntimeError("Local conflict name collision")
+                name=path.name+".polka-conflict-fedora-"+l[:12]
+                row=next((x for x in request("list",peer,parent,share=share) if x["name"]==name),None)
+                if row is None:upload(peer,parent,path,name=name,share=share)
+                elif row["dir"] or request("hash",peer,row["id"],share=share)["hash"]!=l:raise RuntimeError("Phone conflict name collision")
+                stats["conflicts"]+=1
+            baseline["/".join(k)]=[l,r]
+        fd,tmp=tempfile.mkstemp(prefix=key+".",dir=state.parent)
+        try:
+            with os.fdopen(fd,"w") as f:json.dump(baseline,f);f.flush();os.fsync(f.fileno())
+            os.replace(tmp,state)
+        finally:pathlib.Path(tmp).unlink(missing_ok=True)
+        return stats
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app,title="Polka")
         self.set_default_size(780,540)
-        self.peer=None;self.stack=[];self.busy=False;self.entries=None
+        self.peer=None;self.stack=[];self.busy=False;self.entries=None;self.writable=False;self.share=""
         hb=Gtk.HeaderBar();self.set_titlebar(hb)
         self.back=Gtk.Button.new_from_icon_name("go-previous-symbolic");self.back.set_tooltip_text("Back");self.back.connect("clicked",self.go_back);hb.pack_start(self.back)
         refresh=Gtk.Button.new_from_icon_name("view-refresh-symbolic");refresh.set_tooltip_text("Refresh");refresh.connect("clicked",lambda *_:self.refresh());hb.pack_end(refresh)
         pair=Gtk.Button(label="Pair");pair.connect("clicked",self.pair);hb.pack_end(pair)
         metrics=Gtk.Button.new_from_icon_name("utilities-system-monitor-symbolic");metrics.set_tooltip_text("System metrics");metrics.connect("clicked",lambda *_:MetricsWindow(self).present());hb.pack_end(metrics)
+        self.send=Gtk.Button.new_from_icon_name("document-send-symbolic");self.send.set_tooltip_text("Send file to this folder");self.send.connect("clicked",self.send_file);hb.pack_end(self.send)
+        self.sync=Gtk.Button.new_from_icon_name("folder-sync-symbolic");self.sync.set_tooltip_text("Synchronize selected phone and Fedora folders");self.sync.connect("clicked",self.choose_sync);hb.pack_end(self.sync)
+        self.send.set_sensitive(False);self.sync.set_sensitive(False)
         body=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12);body.set_margin_top(16);body.set_margin_bottom(16);body.set_margin_start(20);body.set_margin_end(20);self.set_child(body)
         self.title=Gtk.Label(label="Phone shares",xalign=0);self.title.add_css_class("title-1");body.append(self.title)
         self.status=Gtk.Label(label="Select a folder in Polka on Android.",xalign=0,wrap=True);self.status.add_css_class("dim-label");body.append(self.status)
@@ -73,11 +221,11 @@ class Window(Gtk.ApplicationWindow):
             return False
         threading.Thread(target=worker,daemon=True).start()
     def refresh(self):
-        self.async_job(lambda:request("list",self.peer,self.stack[-1][0]) if self.peer else request("devices"),self.show)
+        self.async_job(lambda:request("list",self.peer,self.stack[-1][0],share=self.share) if self.peer else request("devices"),self.show)
     def go_back(self,*_):
         if self.busy:return
         if len(self.stack)>1:self.stack.pop()
-        else:self.peer=None;self.stack.clear()
+        else:self.peer=None;self.stack.clear();self.writable=False;self.share=""
         self.entries=None;self.refresh()
     def pair(self,*_):
         # Open a terminal with the site's existing pairing command.
@@ -86,7 +234,50 @@ class Window(Gtk.ApplicationWindow):
             if shutil.which(terminal):
                 subprocess.Popen([terminal,*args,"sh","-c",' "$1" телефон; printf "\\nPress Enter to close"; read -r _',"sh",cmd[0]]);return
         self.status.set_text("Run polka телефон in a terminal to pair.")
+    def pick(self,folder,done,start=None):
+        dialog=Gtk.FileChooserNative.new("Select Fedora folder" if folder else "Send file",self,Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN,"Select","Cancel")
+        def response(d,r):
+            if r==Gtk.ResponseType.ACCEPT:
+                path=d.get_file().get_path()
+                if path:done(path)
+            d.destroy()
+        if start:
+            try:dialog.set_current_folder(Gio.File.new_for_path(start))
+            except GLib.Error:pass
+        dialog.connect("response",response);dialog.show()
+    def send_file(self,*_):
+        if self.busy or not self.writable or not self.peer:return
+        peer,node,share=self.peer,self.stack[-1][0],self.share
+        def selected(path):
+            self.status.set_text("Sending…")
+            self.async_job(lambda:upload(peer,node,path,share=share),lambda r:self.status.set_text("Sent: "+r["name"]))
+        self.pick(False,selected)
+    def choose_sync(self,*_):
+        if self.busy or not self.writable or not self.peer:return
+        peer,node,share,remote_path=self.peer,self.stack[-1][0],self.share,[n for _,n in self.stack]
+        def selected(path):
+            self.status.set_text("Comparing both folders…")
+            self.async_job(lambda:sync_pair(peer,node,share,remote_path,path),lambda r:self.status.set_text(f"Sync · sent {r['sent']} · received {r['received']} · conflicts {r['conflicts']} · unchanged {r['unchanged']}"))
+        # Persist only the user's chosen pair, and require an explicit sync action.
+        config=pair_config(peer,share,remote_path)
+        saved=None
+        if config.exists():
+            try:saved=json.loads(config.read_text())["local"]
+            except (OSError,ValueError,KeyError):pass
+        def run(path):
+            remember_pair(peer,share,remote_path,path)
+            selected(path)
+        if saved and pathlib.Path(saved).is_dir():
+            dialog=Gtk.MessageDialog(transient_for=self,modal=True,text="Synchronize both folders?",secondary_text=saved+" ↔ "+"/".join(remote_path)+"\nNo deletions are propagated. Conflicts preserve both versions.")
+            dialog.add_buttons("Cancel",Gtk.ResponseType.CANCEL,"Change folder",Gtk.ResponseType.APPLY,"Sync now",Gtk.ResponseType.ACCEPT)
+            def response(d,r):
+                d.destroy()
+                if r==Gtk.ResponseType.ACCEPT:run(saved)
+                elif r==Gtk.ResponseType.APPLY:self.pick(True,run,saved)
+            dialog.connect("response",response);dialog.present()
+        else:self.pick(True,run,saved)
     def show(self,entries):
+        self.send.set_sensitive(bool(self.peer and self.writable));self.sync.set_sensitive(bool(self.peer and self.writable and self.share))
         self.title.set_text(" / ".join(n for _,n in self.stack) if self.peer else "Phone shares")
         self.status.set_text(f"{len(entries)} items · live" if entries else ("Folder is empty" if self.peer else "Choose a folder on Android: Phone → laptop."))
         if entries==self.entries:return
@@ -105,11 +296,11 @@ class Window(Gtk.ApplicationWindow):
             self.list.append(row)
     def activate(self,e):
         if self.busy:return
-        if not self.peer:self.peer=e["peer"];self.stack=[("root",e["label"])]
+        if not self.peer:self.peer=e["peer"];self.stack=[("root",e["label"])];self.writable=e.get("writable",False);self.share=e.get("share","")
         elif e["dir"]:self.stack.append((e["id"],e["name"]))
         else:
             self.status.set_text("Receiving "+e["name"]+"…")
-            self.async_job(lambda:download(self.peer,e),lambda p:self.status.set_text("Saved: "+str(p)));return
+            self.async_job(lambda:download(self.peer,e,self.share),lambda p:self.status.set_text("Saved: "+str(p)));return
         self.entries=None;self.refresh()
 
 def fmt_bytes(value):
