@@ -99,8 +99,21 @@ fun Screen(b: Browser) {
     var scanning by remember { mutableStateOf(false) }
     val metricPrefs=remember{c.getSharedPreferences("metrics",android.content.Context.MODE_PRIVATE)}
     var liveMetrics by remember{mutableStateOf(metricPrefs.getBoolean("live",true))}
+    var floatingMetrics by remember{mutableStateOf(metricPrefs.getBoolean("floating",true))}
+    val homeGrid=rememberLazyGridState()
+    val headerVisible by remember {
+        derivedStateOf {
+            val layout=homeGrid.layoutInfo
+            if(layout.visibleItemsInfo.isEmpty()) true
+            else layout.visibleItemsInfo.any { it.key=="head" &&
+                it.offset.y + it.size.height > layout.viewportStartOffset &&
+                it.offset.y < layout.viewportEndOffset }
+        }
+    }
+    val homeShowing=here==null && b.hits==null
+    val bottomVitals=floatingMetrics && (!homeShowing || !headerVisible)
     var metricsOpen by remember{mutableStateOf(false)}
-    val hostMetrics=rememberHostMetrics((liveMetrics || metricsOpen) && viewing==null && reading==null && !scanning)
+    val hostMetrics=rememberHostMetrics((metricsOpen || (liveMetrics && ((homeShowing && headerVisible) || bottomVitals))) && viewing==null && reading==null && !scanning)
 
     fun open(i: Item, among: List<Item>, origin: Float) {
         fun show(kinds: Set<Int>) { val l = among.filter { it.e.kind in kinds }; viewing = Viewing(l, l.indexOfFirst { it.addr == i.addr }.coerceAtLeast(0)) }
@@ -132,15 +145,15 @@ fun Screen(b: Browser) {
                     if (deeper) (fadeIn(tween(160)) + scaleIn(move, .88f, o)) togetherWith (fadeOut(tween(110)) + scaleOut(move, 1.06f, o))
                     else (fadeIn(tween(170)) + scaleIn(move, 1.06f, o)) togetherWith (fadeOut(tween(130)) + scaleOut(move, .88f, o))
                 },
-            ) { p -> if (p.shelf != null) Folder(b, p.shelf, ::open) else Crossfade(b.here == null && b.hits != null, label = "home") { if (it) Folder(b, b.everywhere, ::open) else Home(b,hostMetrics,liveMetrics) { metricsOpen=true } } }
+            ) { p -> if (p.shelf != null) Folder(b, p.shelf, ::open) else Crossfade(b.here == null && b.hits != null, label = "home") { if (it) Folder(b, b.everywhere, ::open) else Home(b,hostMetrics,liveMetrics,homeGrid) { metricsOpen=true } } }
 
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .drawBehind { drawRect(Brush.verticalGradient(0f to Color.Transparent, .45f to t.ground.copy(.94f), 1f to t.ground)) }
                 .padding(top = 22.dp).navigationBarsPadding().imePadding().padding(horizontal = 12.dp).padding(bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                verticalArrangement = Arrangement.spacedBy(8.dp),horizontalAlignment=Alignment.CenterHorizontally) {
                 Moving()
                 NoteBar(b)
-                Bottom(b, here, { making = true }, { naming = it }, { previews = true }, hostMetrics, liveMetrics, { metricsOpen=true }, { scanning=true })
+                Bottom(b, here, { making = true }, { naming = it }, { previews = true }, hostMetrics, liveMetrics, bottomVitals, { metricsOpen=true }, { scanning=true })
             }
 
             AnimatedVisibility(scanning, enter = fadeIn() + scaleIn(spring(.9f, 420f), .92f, TransformOrigin(.9f, .1f)), exit = fadeOut() + scaleOut(targetScale = .92f, transformOrigin = TransformOrigin(.9f, .1f))) { Scanner { scanning = false; b.path.clear() } }
@@ -151,7 +164,10 @@ fun Screen(b: Browser) {
     BackHandler((b.incoming.isNotEmpty() || b.carrying.isNotEmpty()) && !b.canUp) { b.incoming = emptyList(); b.carrying = emptyMap() }
     BackHandler(b.query != null) { b.closeSearch() }
     BackHandler(b.chosen.isNotEmpty()) { b.chosen.clear() }
-    if(metricsOpen) MetricsDialog(hostMetrics,liveMetrics,{liveMetrics=it;metricPrefs.edit().putBoolean("live",it).apply()},{metricsOpen=false})
+    if(metricsOpen) MetricsDialog(hostMetrics,liveMetrics,floatingMetrics,
+        {liveMetrics=it;metricPrefs.edit().putBoolean("live",it).apply()},
+        {floatingMetrics=it;metricPrefs.edit().putBoolean("floating",it).apply()},
+        {metricsOpen=false})
     if (making) NameDialog("Новая папка", "", "Создать", { making = false }) { b.mkdir(it) }
     naming?.let { i -> NameDialog("Новое имя", i.e.name, "Переименовать", { naming = null }) { b.rename(i.addr, i.e, it) } }
 }
@@ -163,7 +179,7 @@ private fun look(role: Int): Pair<ImageVector, Int> = when (role) {
 
 /** Начало: главные папки, закладки и диски в том же порядке, что в «Файлах» на ноутбуке. */
 @Composable
-private fun Home(b: Browser, hostMetrics:State<JSONObject?>, liveMetrics:Boolean, metrics:()->Unit) {
+private fun Home(b: Browser, hostMetrics:State<JSONObject?>, liveMetrics:Boolean, grid:LazyGridState, metrics:()->Unit) {
     val t = LocalTones.current
     val online by Link.online.collectAsStateWithLifecycle()
     val vpn by Link.viaVpn.collectAsStateWithLifecycle()
@@ -176,7 +192,7 @@ private fun Home(b: Browser, hostMetrics:State<JSONObject?>, liveMetrics:Boolean
         return onPlaced { y[0] = ((it.positionInRoot().y + it.size.height / 2) / tall).coerceIn(0f, 1f) }
             .pointerInput(p.addr) { awaitEachGesture { awaitFirstDown(false); b.peek(p.addr) } }.clickable { b.open(p.addr, p.name, y[0]) }
     }
-    LazyVerticalGrid(GridCells.Fixed(2), Modifier.fillMaxSize().statusBarsPadding(), rememberLazyGridState(),
+    LazyVerticalGrid(GridCells.Fixed(2), Modifier.fillMaxSize().statusBarsPadding(), grid,
         contentPadding = PaddingValues(Edge, 14.dp, Edge, 150.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         val whole: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
         item("head", whole) { Row(Modifier.padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -348,18 +364,23 @@ fun Badge(e: Entry, addr: String, dp: Int, m: Modifier = Modifier.size(dp.dp)) {
 private enum class Mode { Plain, Search, Chosen, Carry }
 
 @Composable
-private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit, previews: () -> Unit, hostMetrics:State<JSONObject?>, liveMetrics:Boolean, metrics:()->Unit, scan:()->Unit) {
+private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit, previews: () -> Unit, hostMetrics:State<JSONObject?>, liveMetrics:Boolean, bottomVitals:Boolean, metrics:()->Unit, scan:()->Unit) {
     val t = LocalTones.current
     val c = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { l: List<Uri> -> if (l.isNotEmpty() && s != null) Transfers.upload(c, l, s.addr) }
     val mode = when { b.chosen.isNotEmpty() -> Mode.Chosen; b.incoming.isNotEmpty() || b.carrying.isNotEmpty() -> Mode.Carry; b.query != null -> Mode.Search; else -> Mode.Plain }
-    AnimatedContent(mode, Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(t.raised), label = "bottom",
+    AnimatedContent(mode, Modifier.clip(RoundedCornerShape(26.dp)).background(t.raised).animateContentSize(), label = "bottom",
         transitionSpec = { (fadeIn(tween(150)) + slideInVertically(spring(.85f, 600f)) { it / 3 }) togetherWith fadeOut(tween(90)) using SizeTransform(false) }) { m ->
         when (m) {
             Mode.Plain -> Row(Modifier.height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Press(Icons.search, if(s==null) "Найти на ноутбуке" else "Найти здесь",t.soft){ b.startSearch() }
-                MetricsChip(hostMetrics,liveMetrics,Modifier.weight(1f),metrics)
+                val screenWidth=with(androidx.compose.ui.platform.LocalDensity.current){LocalWindowInfo.current.containerSize.width.toDp()}
+                val chipWidth=(screenWidth - (if(s==null) 128.dp else 224.dp)).coerceIn(68.dp,136.dp)
+                AnimatedVisibility(bottomVitals, enter=fadeIn(tween(140))+expandHorizontally(expandFrom=Alignment.CenterHorizontally),
+                    exit=fadeOut(tween(110))+shrinkHorizontally(shrinkTowards=Alignment.CenterHorizontally)) {
+                    MetricsChip(hostMetrics,liveMetrics,Modifier.width(chipWidth),metrics)
+                }
                 if (s == null) { Press(Icons.scan,"Сканировать код ноутбука",t.soft,scan); return@Row }
                 Box {
                     var on by remember { mutableStateOf(false) }
@@ -390,7 +411,7 @@ private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit
                     if (b.query.isNullOrEmpty()) Text("Имя или его часть", color = t.soft, fontSize = 16.sp)
                     BasicTextField(b.query ?: "", b::search, Modifier.fillMaxWidth().focusRequester(focus), textStyle = TextStyle(t.ink, 16.sp), singleLine = true, cursorBrush = SolidColor(t.accent))
                 }
-                Press(Icons.metrics, "Показатели системы",t.accent){keyboard?.hide();metrics()}
+                if(bottomVitals) Press(Icons.metrics, "Показатели системы",t.accent){keyboard?.hide();metrics()}
                 Press(Icons.close, "Закрыть поиск") { b.closeSearch() }
             }
             Mode.Carry -> Row(Modifier.height(56.dp).padding(start = 18.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
