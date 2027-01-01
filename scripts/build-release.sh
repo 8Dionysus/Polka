@@ -16,6 +16,8 @@ export POLKA_SIGNING_PROPERTIES="$(realpath "$POLKA_SIGNING_PROPERTIES")"
 [[ -r "$POLKA_SIGNING_PROPERTIES" && -r "$(dirname "$POLKA_SIGNING_PROPERTIES")/polka.p12" ]]
 case "$POLKA_SIGNING_PROPERTIES" in "$root"/*) echo 'Signing input must be outside the checkout.' >&2; exit 1;; esac
 rpmbuild="${RPMBUILD_BIN:-rpmbuild}"; command -v "$rpmbuild" >/dev/null
+rpmhelper="${RPMBUILD_HELPER_DIR:-/usr/lib/rpm}"
+[[ -x "$rpmhelper/check-buildroot" && -x "$rpmhelper/check-files" && -d "$rpmhelper/fileattrs" ]]
 [[ "$(uname -m)" == x86_64 ]]
 dist="${RPM_DIST:-.fc45}"; [[ "$dist" =~ ^\.fc[0-9]+$ ]]
 epoch="$(git show -s --format=%ct HEAD)"; export SOURCE_DATE_EPOCH="$epoch"
@@ -52,6 +54,8 @@ find "$bundle" -exec touch -d "@$epoch" {} +
 # Package already-built binaries only; don't mutate the executable via automatic strip/postinstall.
 "$rpmbuild" -bb fedora/polka.spec --define "_topdir $buildroot/rpmbuild" --define "bundle $bundle" --define "dist $dist" \
     --define "_buildhost release.local" --define "_build_id_links none" --define "__os_install_post %{nil}" \
+    --define "__arch_install_post $rpmhelper/check-buildroot" --define "__check_files $rpmhelper/check-files %{buildroot}" \
+    --define "_fileattrsdir $rpmhelper/fileattrs" \
     --define "source_date_epoch_from_changelog 0" --define "clamp_mtime_to_source_date_epoch 1" \
     --define "use_source_date_epoch_as_buildtime 1" --define "_binary_payload w9.zstdio"
 mapfile -t rpms < <(find "$buildroot/rpmbuild/RPMS/x86_64" -name "polka-$version-1$dist.x86_64.rpm" -type f)

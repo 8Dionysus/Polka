@@ -22,7 +22,7 @@ JDK21, Gradle9.9.4, Android SDK37.2 and Build Tools37.0.0. Set:
   never copy credentials into Git or staging. Do not regenerate signing keys.
 - `POLKA_PROVENANCE_ENGINE`: compatible local engine checkout with provenance.py
   and bridge.py, needed for the isolated passport regression.
-- Optionally `RPMBUILD_BIN`, `RPM_DIST` (defaults .fc45), `CARGO_OFFLINE=1`,
+- Optionally `RPMBUILD_BIN`, `RPMBUILD_HELPER_DIR`, `RPM_DIST` (defaults .fc45), `CARGO_OFFLINE=1`,
   `GRADLE_OFFLINE=1`, `CARGO_BUILD_JOBS`.
 
 ```sh
@@ -32,7 +32,7 @@ scripts/build-release.sh 2.8
 The command runs Rust, synchronization, TLS and provenance regression tests,
 builds a signed ARM64 APK and matching Fedora RPM/archive, checks identities,
 previous Android signing certificate, neutral package ownership/time and private
-build paths, then writes SHA256SUMS. Artifacts go to a new
+build paths, then writes SHA256SUMS. RPMs use header/payload digests (not a GPG publisher signature). Artifacts go to a new
 `release-assets/VERSION/` (no overwrite).
 It neither installs/restarts services nor pushes/tags/publishes GitHub releases.
 The local build is not a substitute for real-device QA; keep preview status.

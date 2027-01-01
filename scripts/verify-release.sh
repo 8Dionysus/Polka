@@ -44,7 +44,7 @@ if strings "$binary" | grep -F "${patterns[@]}" >/dev/null; then
     echo 'Private build path detected in host binary.' >&2;exit 1
 fi
 python3 -m py_compile "$tarroot/polka-desktop"
-rpm -K "$rpmfile"
+rpm -K --nosignature "$rpmfile"
 [[ "$(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH} %{BUILDHOST} %{BUILDTIME}' "$rpmfile")" == "polka $version 1$dist x86_64 release.local $epoch" ]]
 python3 - "$rpmfile" "$epoch" <<'PY'
 import subprocess,sys
