@@ -1,5 +1,5 @@
 //! Полка: папки ноутбука на телефоне.
-mod provenance; mod reverse; mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
+mod backup; mod catalog; mod provenance; mod reverse; mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
 
 use anyhow::{Context, Result, bail};
 use config::{Config, Devices, Invite};
@@ -12,6 +12,8 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const HELP: &str = "polka — папки ноутбука на телефоне
 
+  polka backup|restore|snapshot ИСТОЧНИК ПАПКА
+  polka verify ПАПКА_КОПИИ
   polka открыть / Ноутбук     показать весь ноутбук, в порядке боковой панели «Файлов»
   polka открыть ПАПКА [ИМЯ]   показать только эту папку
   polka закрыть ПАПКА         убрать папку с телефона (сами файлы остаются)
@@ -26,6 +28,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map(String::as_str);
     match arg(0) {
+        Some(op @ ("backup" | "restore" | "verify" | "snapshot")) => {
+            let source = std::path::Path::new(arg(1).context("Выберите источник")?);
+            println!("{}", backup::run(op,source,arg(2).map(std::path::Path::new))?);
+            Ok(())
+        }
         Some("служба") => tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?.block_on(serve()),
         Some("открыть") => {
             let mut c = Config::load()?;

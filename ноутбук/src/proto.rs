@@ -9,6 +9,8 @@ pub struct Entry {
     #[prost(uint32, tag = "5")] pub count: u32,
     /// Для находок поиска: адрес папки, в которой лежит.
     #[prost(string, tag = "6")] pub parent: String,
+    #[prost(string, tag = "7")] pub identity: String,
+    #[prost(string, tag = "8")] pub version: String,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Listing {

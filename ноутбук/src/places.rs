@@ -34,7 +34,7 @@ fn disk_mounts() -> Vec<(String, PathBuf)> {
         let path = PathBuf::from(left.split(' ').nth(4)?.replace("\\040", " "));
         let mut r = right.split(' ');
         let (fs_, src) = (r.next()?, r.next()?);
-        let real = src.starts_with("/dev/") && !matches!(fs_, "squashfs" | "iso9660") && !path.starts_with("/boot") && !path.starts_with("/var");
+        let real = (src.starts_with("/dev/") || matches!(fs_, "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs" | "davfs" | "9p")) && !matches!(fs_, "squashfs" | "iso9660") && !path.starts_with("/boot") && !path.starts_with("/var");
         real.then(|| (src.to_owned(), path))
     }).collect();
     found.sort_by_key(|x| x.1.as_os_str().len());
@@ -45,8 +45,8 @@ fn disk_mounts() -> Vec<(String, PathBuf)> {
 /// Btrfs-подтома могут иметь отдельный st_dev, даже на том же устройстве.
 fn disks() -> Vec<PathBuf> {
     let mut found = disk_mounts();
-    let mut seen = Vec::new();
-    found.retain(|x| !seen.contains(&x.0) && { seen.push(x.0.clone()); true });
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|x| seen.insert(x.1.clone()));
     found.into_iter().map(|x| x.1).collect()
 }
 
@@ -62,7 +62,24 @@ pub fn search_mounts(base: &Path) -> Vec<PathBuf> {
 
 pub fn list(shelf: &Shelf) -> Vec<Place> {
     let Some(all) = shelf.roots.iter().find(|r| r.path == Path::new("/")) else {
-        return shelf.roots.iter().map(|r| place(&r.id, r.name.clone(), &r.path, Role::Bookmark)).collect();
+        let mut entries = Vec::new();
+        let mounts = disks();
+        for r in &shelf.roots {
+            entries.push(place(&r.id, r.name.clone(), &r.path, Role::Bookmark));
+            for p in &mounts {
+                let Ok(rel) = p.strip_prefix(&r.path) else { continue };
+                let Some(rel) = rel.to_str() else { continue };
+                let addr = if rel.is_empty() {r.id.clone()} else {format!("{}/{rel}",r.id)};
+                if shelf.at(&addr).is_err() { continue }
+                let mut d = place(&addr, p.file_name().unwrap_or_default().to_string_lossy().into_owned(), p, Role::Disk);
+                if let Ok(v) = rustix::fs::statvfs(p) {
+                    d.free = v.f_bavail * v.f_frsize;
+                    d.total = v.f_blocks * v.f_frsize;
+                }
+                entries.push(d);
+            }
+        }
+        return entries;
     };
     let at = |p: &Path| format!("{}{}", all.id, p.to_str().unwrap_or_default().trim_end_matches('/'));
     let known = user_dirs();

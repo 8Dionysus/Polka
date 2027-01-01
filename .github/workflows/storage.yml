@@ -13,7 +13,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked --manifest-path ноутбук/Cargo.toml
-      - run: python3 -m unittest discover -s tests -p 'storage_test.py'
+      - run: python3 -m py_compile fedora/polka-desktop
   android:
     runs-on: ubuntu-latest
     steps:

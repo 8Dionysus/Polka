@@ -5,7 +5,7 @@ use crate::{
     proto::{Kind, Root, Roots},
     haul::Progress,
     places,
-    shelf::{Fail, Shelf, fd_path, good_name, mtime_ms, place},
+    shelf::{Fail, Shelf, fd_path, good_name, place},
     thumbs::Thumbs,
 };
 use axum::{
@@ -79,6 +79,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/provenance", get(provenance))
         .route("/v1/list", get(list))
         .route("/v1/find", get(find))
+        .route("/v1/scan", get(scan))
+        .route("/v1/inspect", get(inspect))
         .route("/v1/thumb", get(thumb))
         .route("/v1/file", get(read).put(write))
         .route("/v1/op", post(op))
@@ -148,6 +150,37 @@ async fn list(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
     let s = app.shelf();
     Ok(proto(&disk(move || s.list(&a.p)).await?))
 }
+static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+async fn inspect(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
+    let shelf = app.shelf();
+    let permit = READERS.acquire().await.map_err(|_|Fail::Denied)?;
+    let report = disk(move || {
+        let _permit = permit;
+        crate::catalog::inspect(&shelf, &a.p, a.s == 1)
+    }).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], report.to_string()).into_response())
+}
+
+async fn scan(State(app): S, Extension(peer): Extension<Peer>, Query(a): Query<At>) -> Result<Response, Fail> {
+    let permit = READERS.acquire().await.map_err(|_|Fail::Denied)?;
+    let shelf = app.shelf();
+    if !a.p.is_empty() { shelf.at(&a.p)?; }
+    let (out, rx) = mpsc::channel::<std::io::Result<Bytes>>(32);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let check = || out.is_closed() || !Arc::ptr_eq(&shelf, &app.shelf())
+            || !app.devices.read().unwrap().knows(&peer.0);
+        crate::catalog::scan(&shelf, &a.p, &a.q, a.s == 1, check, |row| {
+            out.blocking_send(Ok(format!("{row}\n").into())).is_ok()
+        });
+    });
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|x| (x,rx))
+    }));
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
+}
+
 async fn find(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
     let s = app.shelf();
     Ok(proto(&disk(move || s.find(&a.p, &a.q)).await?))
@@ -210,7 +243,7 @@ async fn read(State(app): S, Query(a): Query<At>, headers: HeaderMap) -> Result<
         Ok((f, m))
     }).await?;
     let len = meta.len();
-    let tag = format!("\"{:x}-{:x}\"", mtime_ms(&meta), len);
+    let tag = format!("\"{}\"", crate::catalog::version(&meta));
     let fresh = headers.get(header::IF_RANGE).is_none_or(|v| v.as_bytes() == tag.as_bytes());
     let part = if fresh { range(&headers, len) } else { None };
     let (code, from, to) = match part {
@@ -243,7 +276,7 @@ async fn read(State(app): S, Query(a): Query<At>, headers: HeaderMap) -> Result<
 }
 
 #[derive(Deserialize)]
-struct Put { p: String, name: String, #[serde(default)] mtime: i64, size: Option<u64> }
+struct Put { p: String, name: String, #[serde(default)] mtime: i64, size: Option<u64>, sha256: Option<String> }
 
 /// Недописанный файл. Если телефон пропал посреди передачи, сервер бросает обработчик на полуслове,
 /// и убрать за собой может только `Drop`.
@@ -271,7 +304,16 @@ async fn write(State(app): S, Query(a): Query<Put>, body: Body) -> Result<Respon
     let job = tokio::task::spawn_blocking(move || -> Result<(u64, fs::File), Fail> {
         let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
         let mut n = 0;
-        while let Some(b) = rx.blocking_recv() { out.write_all(&b)?; n += b.len() as u64 }
+        let mut hash = a.sha256.as_ref().map(|_| aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256));
+        while let Some(b) = rx.blocking_recv() {
+            if let Some(h) = &mut hash { h.update(&b); }
+            out.write_all(&b)?;
+            n += b.len() as u64;
+        }
+        if let (Some(h),Some(want)) = (hash,a.sha256)
+            && crate::catalog::hex(h.finish().as_ref()) != want {
+            return Err(Fail::Io("SHA-256 не совпадает".into()))
+        }
         Ok((n, out.into_inner().map_err(|e| Fail::Io(e.to_string()))?))
     });
     let mut whole = true;

@@ -133,6 +133,7 @@ impl Shelf {
         Some(Entry {
             kind: if folder { Kind::Folder } else { Kind::of(&name) } as i32,
             size: if folder { 0 } else { meta.len() },
+            identity: crate::catalog::identity(&meta), version: crate::catalog::version(&meta),
             mtime: mtime_ms(&meta), name, count, parent: String::new(),
         })
     }
@@ -151,6 +152,22 @@ impl Shelf {
     /// поэтому рядом идёт короткий живой обход: он ловит то, что появилось сегодня.
     pub fn find(&self, addr: &str, query: &str) -> Res<Listing> {
         let whole = self.roots.iter().find(|r| r.path == Path::new("/"));
+        if addr.is_empty() && whole.is_none() {
+            let mut out = Listing::default();
+            let mut first_error = None;
+            let mut reachable = false;
+            for root in &self.roots {
+                if root.id.is_empty() { continue }
+                match self.find(&root.id, query) {
+                    Ok(mut page) => { reachable = true; out.entries.append(&mut page.entries); }
+                    Err(e) => { first_error.get_or_insert(e); }
+                }
+            }
+            if !reachable { return Err(first_error.unwrap_or(Fail::NotFound)) }
+            out.entries.sort_by_key(|e| std::cmp::Reverse(e.mtime));
+            out.entries.truncate(500);
+            return Ok(out)
+        }
         let spot = match (addr, whole) { ("", Some(r)) => Spot { root: r, rel: PathBuf::new() }, _ => self.at(addr)? };
         spot.dir()?;
         let words: Vec<String> = fold(query).split_whitespace().map(str::to_owned).collect();
@@ -164,7 +181,7 @@ impl Shelf {
             // вложенные подтома получают собственные точки старта: same_file_system
             // иначе не переходит границу st_dev, в том числе внутри одного Btrfs SSD.
             let mut areas: Vec<PathBuf> = places::search_mounts(&base);
-            if base == Path::new("/") { areas.extend(order.iter().skip(1).take(5).cloned()); }
+            if base == Path::new("/") { areas.extend(order.iter().take(6).cloned()); }
             else { areas.insert(0, base.clone()); }
             let mut roots = std::collections::HashSet::new();
             areas.retain(|p| roots.insert(p.clone()) && p.strip_prefix(&spot.root.path).ok().is_some_and(|rel| {
@@ -176,7 +193,9 @@ impl Shelf {
         let mut hits: Vec<_> = live.into_iter().chain(index).filter(|p| seen.insert(p.clone())).filter_map(|p| {
             let name = p.file_name()?.to_str()?.to_owned();
             if name.starts_with(TEMP) || p.starts_with(state_dir()) { return None }
-            let m = fs::symlink_metadata(&p).ok()?;
+            let address = format!("{}/{}", spot.root.id, p.strip_prefix(&spot.root.path).ok()?.to_str()?);
+            let fd = self.at(&address).ok()?.open(OFlags::PATH | OFlags::NOFOLLOW).ok()?;
+            let m = fs::metadata(fd_path(&fd)).ok()?;
             if !m.is_dir() && !m.is_file() { return None }
             let up = p.parent()?;
             let rel = up.strip_prefix(&spot.root.path).ok()?.to_str()?;
@@ -186,7 +205,8 @@ impl Shelf {
             let direct = fold(&name);
             Some(((buried, !words.iter().all(|w| direct.contains(w)), !direct.starts_with(&words[0]), rank, std::cmp::Reverse(mtime_ms(&m))), Entry {
                 kind: if m.is_dir() { Kind::Folder } else { Kind::of(&name) } as i32,
-                size: if m.is_dir() { 0 } else { m.len() }, mtime: mtime_ms(&m), count: u32::MAX, name,
+                size: if m.is_dir() { 0 } else { m.len() }, identity: crate::catalog::identity(&m), version: crate::catalog::version(&m),
+                mtime: mtime_ms(&m), count: u32::MAX, name,
                 parent: if rel.is_empty() { spot.root.id.clone() } else { format!("{}/{rel}", spot.root.id) },
             }))
         }).collect();
