@@ -16,6 +16,18 @@ pub struct Listing {
     #[prost(uint64, tag = "2")] pub free: u64,
 }
 #[derive(Clone, PartialEq, prost::Message)]
+pub struct SemanticListing {
+    #[prost(string, tag = "1")] pub status: String,
+    #[prost(string, tag = "2")] pub message: String,
+    #[prost(message, repeated, tag = "3")] pub entries: Vec<Entry>,
+    #[prost(string, tag = "4")] pub scope_label: String,
+    #[prost(uint32, optional, tag = "5")] pub indexed: Option<u32>,
+    #[prost(uint32, optional, tag = "6")] pub observations: Option<u32>,
+    #[prost(uint32, tag = "7")] pub skipped_noncurrent: u32,
+    #[prost(uint32, tag = "8")] pub returned: u32,
+    #[prost(uint32, tag = "9")] pub index_limit: u32,
+}
+#[derive(Clone, PartialEq, prost::Message)]
 pub struct Root {
     #[prost(string, tag = "1")] pub id: String,
     #[prost(string, tag = "2")] pub name: String,

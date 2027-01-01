@@ -254,6 +254,49 @@ private fun Folder(b: Browser, s: Shelf, open: (Item, List<Item>, Float) -> Unit
             contentPadding = PaddingValues(start = if (tiles) Edge else 0.dp, end = if (tiles) Edge else 0.dp, bottom = 190.dp),
             horizontalArrangement = Arrangement.spacedBy(if (tiles) 8.dp else 0.dp)) {
             item("head", { GridItemSpan(maxLineSpan) }, "head") { Head(s, items?.map { it.e }, found != null, if (tiles) 0.dp else Edge) }
+            if (found != null && !b.query.isNullOrBlank()) {
+                val semantic = b.semantic
+                item("semantic-control", { GridItemSpan(maxLineSpan) }) {
+                    Column(Modifier.padding(horizontal = Edge).padding(bottom = 10.dp)) {
+                        Text(if (b.semanticLoading) "Смысловой поиск…" else if (semantic == null) "Найти по смыслу" else "Повторить смысловой поиск",
+                            Modifier.clip(RoundedCornerShape(12.dp)).background(t.card).clickable(enabled = !b.semanticLoading) { b.searchSemantic() }.padding(12.dp),
+                            color = t.accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        if (semantic != null) {
+                            Text("Кандидаты по смыслу", Modifier.padding(top = 12.dp), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            Text(semantic.message, Modifier.padding(top = 3.dp), color = t.soft, fontSize = 13.sp)
+                            if (semantic.scopeLabel.isNotEmpty()) {
+                                val coverage = semantic.indexed?.let { count ->
+                                    semantic.observations?.let { "индекс $count/$it наблюдений" } ?: "индекс $count записей"
+                                } ?: "объём индекса не подтверждён"
+                                Text("${semantic.scopeLabel} · $coverage", Modifier.padding(top = 3.dp), color = t.soft, fontSize = 13.sp)
+                            }
+                            if (semantic.status == "ok") {
+                                Text("Показано ${semantic.entries.size} из ${semantic.returned} кандидатов по индексу (до ${semantic.indexLimit}) · здесь только доступные файлы. Устаревших записей: ${semantic.skippedNoncurrent}.",
+                                    Modifier.padding(top = 3.dp), color = t.soft, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+                if (semantic != null && semantic.status == "ok") {
+                    val candidates = semantic.entries.map { Item("${it.parent}/${it.name}", it) }
+                    items(candidates, { "semantic:" + it.addr }) { i ->
+                        // A semantic result never reads content just to display its
+                        // row. Opening a file is a separate explicit user action.
+                        Row(Modifier.fillMaxWidth().clickable { open(i, candidates, .5f) }.padding(horizontal = Edge, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.doc, null, Modifier.size(26.dp), tint = t.accent)
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(i.e.name, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.MiddleEllipsis)
+                                Text(i.e.parent.substringAfter('/', "Система").replace("/", " / "), color = t.soft, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.StartEllipsis)
+                            }
+                        }
+                    }
+                }
+                item("lexical-heading", { GridItemSpan(maxLineSpan) }) {
+                    Text("По имени и пути", Modifier.padding(horizontal = Edge).padding(top = 8.dp, bottom = 4.dp), color = t.soft, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
             if (items != null) items(items, { it.addr }, contentType = { if (tiles) 1 else 0 }) { i ->
                 val picked = i.addr in b.chosen
                 val glow by animateFloatAsState(if (picked) 1f else if (found == null && i.e.name in s.fresh) .8f else 0f, tween(420), label = "glow")

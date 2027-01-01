@@ -27,6 +27,18 @@ data class Entry(
 
 @Immutable @Serializable
 data class Listing(@ProtoNumber(1) val entries: List<Entry> = emptyList(), @ProtoNumber(2) val free: Long = 0)
+@Immutable @Serializable
+data class SemanticListing(
+    @ProtoNumber(1) val status: String = "",
+    @ProtoNumber(2) val message: String = "",
+    @ProtoNumber(3) val entries: List<Entry> = emptyList(),
+    @ProtoNumber(4) val scopeLabel: String = "",
+    @ProtoNumber(5) val indexed: Int? = null,
+    @ProtoNumber(6) val observations: Int? = null,
+    @ProtoNumber(7) val skippedNoncurrent: Int = 0,
+    @ProtoNumber(8) val returned: Int = 0,
+    @ProtoNumber(9) val indexLimit: Int = 0,
+)
 @Serializable data class Root(@ProtoNumber(1) val id: String = "", @ProtoNumber(2) val name: String = "")
 @Serializable data class Roots(@ProtoNumber(1) val host: String = "", @ProtoNumber(2) val roots: List<Root> = emptyList(),
     @ProtoNumber(3) val places: List<Place> = emptyList(), @ProtoNumber(4) val hidden: Boolean = false,

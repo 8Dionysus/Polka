@@ -1,5 +1,5 @@
 //! Полка: папки ноутбука на телефоне.
-mod search_index; mod provenance; mod reverse; mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
+mod semantic; mod search_index; mod provenance; mod reverse; mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
 
 use anyhow::{Context, Result, bail};
 use config::{Config, Devices, Invite};
@@ -16,6 +16,8 @@ const HELP: &str = "polka — папки ноутбука на телефоне
   polka открыть ПАПКА [ИМЯ]   показать только эту папку
   polka закрыть ПАПКА         убрать папку с телефона (сами файлы остаются)
   polka папки                 что открыто
+  polka смысл ROOT INDEX BINARY SOCKET sha256:MODEL [BUILD_RECEIPT_JSON]
+  polka смысл выключить       отключить смысловой поиск (индекс остаётся)
   polka индекс ПАПКА          создать/обновить частный индекс открытой папки
   polka телефон               познакомить новый телефон: QR-код на две минуты
   polka телефон --adb         то же, но приглашение уходит на подключённый по adb телефон
@@ -44,6 +46,7 @@ fn main() -> Result<()> {
             c.save()?;
             reload()
         }
+        Some("смысл") => { if arg(1)==Some("выключить")&&args.len()==2 {semantic::disable()?;println!("Смысловой поиск выключен");}else{semantic::configure(&args[1..],&Config::load()?)?;println!("Смысловой поиск настроен; нужен запущенный владельцем приватный Unix-сокет.");} Ok(()) }
         Some("индекс") => { let c=Config::load()?; let p=PathBuf::from(arg(1).context("какую открытую папку индексировать?")?); let n=search_index::register(&p,&c)?; println!("Частный индекс: {} · {} байт",p.display(),n); Ok(()) }
         Some("папки") => { for f in Config::load()?.folders { println!("{}  {}", f.name, f.path.display()) } Ok(()) }
         Some("телефоны") => { for d in Devices::load().list { println!("{}  {}", d.name, &d.fingerprint[..16]) } Ok(()) }

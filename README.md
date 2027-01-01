@@ -12,9 +12,9 @@ A native file browser for accessing and organizing files on a Linux computer ove
 - Local network discovery, automatic route selection, and resumable transfers.
 - Mutual TLS authentication and file operations confined to the folders shared by the host.
 
-## Android ↔ Fedora (2.11 preview)
+## Android ↔ Fedora (2.12 preview)
 
-Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.11-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and optionally enable write access or background sharing. The Fedora application lists phone shares and saves selected files to Downloads/Polka. Explicitly paired folders can synchronize in both directions, preserving conflicting and previous versions rather than overwriting them silently. Deletions are not propagated. See [the sync guide](fedora/SYNC.md) for permission, conflict, and service details.
+Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.12-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and optionally enable write access or background sharing. The Fedora application lists phone shares and saves selected files to Downloads/Polka. Explicitly paired folders can synchronize in both directions, preserving conflicting and previous versions rather than overwriting them silently. Deletions are not propagated. See [the sync guide](fedora/SYNC.md) for permission, conflict, and service details.
 
 For missing desktop dependencies: `sudo dnf install python3-gobject gtk4`. See [release workflow](RELEASES.md).
 
@@ -112,9 +112,9 @@ Polka never creates or edits this config. No audit runs until requested. The rep
 never raw paths, hashes or artifact content; the application does not upload
 or save it. Counts are local corpus information, not a public report.
 
-[Download Polka 2.11 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.11): owner-only per-scope lexical indexes supplement the live search without changing the service privilege boundary. Android product code unchanged. Search remains bounded and the index may lag; phone validation remains open.
+[Download Polka 2.12 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.12): explicit metadata-only semantic candidates, separate from lexical search. Requires an owner-configured private index and local runtime; no network model or provenance attestation.
 
-Current source: **2.11 preview**. The project is under active development.
+Current source: **2.12 preview**. The project is under active development.
 
 
 ### Optional fast private search index (Fedora 2.11)
@@ -135,3 +135,37 @@ live traversal still supplements the index; this is lexical path/name search,
 not file content or semantic search. Every candidate is reopened through the
 authorized share's kernel fence, so stale, linked, or inaccessible paths
 cannot become returned entries.
+
+### Optional semantic candidates (2.12)
+
+The ordinary name/path search is unchanged. In Android search, tap **Найти
+по смыслу** to explicitly request a separate list of candidates, never
+replacing lexical hits or showing artifact-content previews automatically.
+The paired phone uses the existing authenticated TLS service; it cannot
+change the configuration, trigger model downloads or access the model socket.
+
+On Fedora, the owner first builds a private metadata-only index using
+Abyss Provenance Core 0.6.x and configures an already shared subtree:
+
+    polka смысл ROOT INDEX BINARY SOCKET sha256:MODEL [BUILD_RECEIPT_JSON]
+    polka смысл выключить
+
+All paths absolute, no symlink components. Index and optional build receipt
+are owner 0600 non-linked regular files in private 0700 parents. The binary
+must be owner/root executable, not writable by others, and is pinned by file
+identity. The socket is an owner Unix socket in a private 0700 parent;
+its runtime is started/stopped only by the owner, not Polka. A missing socket
+reports unavailable. No TCP socket is exposed. Config is stored privately in
+Polka's state directory. The optional owner-supplied semantic-build JSON
+receipt is bound to the registered index fingerprint: exact index counts
+are displayed only while that fingerprint matches; otherwise the coverage
+count is shown as unconfirmed. Re-register after a rebuild to refresh counts.
+
+Queries are bounded to one concurrent execution, 12 seconds plus a 1-second
+kill grace, and 20 candidates from the **whole configured index**. They are
+then filtered to the requested shared folder and reopened using the kernel
+fence, excluding stale/unavailable entries and links. A narrower folder
+therefore may show fewer or no results; this is not an exhaustive folder
+ranking. The engine itself checks recorded subject fingerprints and reads
+no artifact bodies. Similarity is not evidence of origin, authorship or
+provenance, and Polka does not attest the model runtime from its socket.
