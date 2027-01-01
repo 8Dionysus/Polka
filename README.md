@@ -12,9 +12,9 @@ A native file browser for accessing and organizing files on a Linux computer ove
 - Local network discovery, automatic route selection, and resumable transfers.
 - Mutual TLS authentication and file operations confined to the folders shared by the host.
 
-## Android ↔ Fedora (2.10 preview)
+## Android ↔ Fedora (2.11 preview)
 
-Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.10-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and optionally enable write access or background sharing. The Fedora application lists phone shares and saves selected files to Downloads/Polka. Explicitly paired folders can synchronize in both directions, preserving conflicting and previous versions rather than overwriting them silently. Deletions are not propagated. See [the sync guide](fedora/SYNC.md) for permission, conflict, and service details.
+Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.11-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and optionally enable write access or background sharing. The Fedora application lists phone shares and saves selected files to Downloads/Polka. Explicitly paired folders can synchronize in both directions, preserving conflicting and previous versions rather than overwriting them silently. Deletions are not propagated. See [the sync guide](fedora/SYNC.md) for permission, conflict, and service details.
 
 For missing desktop dependencies: `sudo dnf install python3-gobject gtk4`. See [release workflow](RELEASES.md).
 
@@ -112,6 +112,26 @@ Polka never creates or edits this config. No audit runs until requested. The rep
 never raw paths, hashes or artifact content; the application does not upload
 or save it. Counts are local corpus information, not a public report.
 
-[Download Polka 2.10 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.10): search matches relative paths as well as file names and includes visible mounted disks and Btrfs subvolumes, without changing shares. Android product code unchanged. Search remains bounded and the index may lag; phone validation remains open.
+[Download Polka 2.11 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.11): owner-only per-scope lexical indexes supplement the live search without changing the service privilege boundary. Android product code unchanged. Search remains bounded and the index may lag; phone validation remains open.
 
-Current source: **2.10 preview**. The project is under active development.
+Current source: **2.11 preview**. The project is under active development.
+
+
+### Optional fast private search index (Fedora 2.11)
+
+`polka индекс /absolute/already-shared/folder` explicitly creates or refreshes
+a lexical search index for that existing share subtree (up to eight scopes;
+not the filesystem root). Install Fedora's `plocate` package if using the
+standalone archive. Indexes are under `$XDG_STATE_HOME/polka/search-index`
+(or `~/.local/state/polka/search-index`), privately owned (0700 directories,
+0600 database/registration). No system database or group permissions change;
+service retains NoNewPrivileges. Registered scopes refresh sequentially in
+the service, at most around every 30 minutes, never on the search request path.
+Each update is limited to 120 seconds and 256 MiB and atomically replaces the
+previous index only on success. Revoked shares are skipped; no new scope is
+created remotely. Build caches, VCS internals, snapshot and common backup
+directory names are pruned; Polka's own state is excluded. The existing short
+live traversal still supplements the index; this is lexical path/name search,
+not file content or semantic search. Every candidate is reopened through the
+authorized share's kernel fence, so stale, linked, or inaccessible paths
+cannot become returned entries.

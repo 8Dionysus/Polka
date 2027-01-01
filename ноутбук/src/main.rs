@@ -1,5 +1,5 @@
 //! Полка: папки ноутбука на телефоне.
-mod provenance; mod reverse; mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
+mod search_index; mod provenance; mod reverse; mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
 
 use anyhow::{Context, Result, bail};
 use config::{Config, Devices, Invite};
@@ -16,6 +16,7 @@ const HELP: &str = "polka — папки ноутбука на телефоне
   polka открыть ПАПКА [ИМЯ]   показать только эту папку
   polka закрыть ПАПКА         убрать папку с телефона (сами файлы остаются)
   polka папки                 что открыто
+  polka индекс ПАПКА          создать/обновить частный индекс открытой папки
   polka телефон               познакомить новый телефон: QR-код на две минуты
   polka телефон --adb         то же, но приглашение уходит на подключённый по adb телефон
   polka телефоны              какие телефоны знакомы
@@ -43,6 +44,7 @@ fn main() -> Result<()> {
             c.save()?;
             reload()
         }
+        Some("индекс") => { let c=Config::load()?; let p=PathBuf::from(arg(1).context("какую открытую папку индексировать?")?); let n=search_index::register(&p,&c)?; println!("Частный индекс: {} · {} байт",p.display(),n); Ok(()) }
         Some("папки") => { for f in Config::load()?.folders { println!("{}  {}", f.name, f.path.display()) } Ok(()) }
         Some("телефоны") => { for d in Devices::load().list { println!("{}  {}", d.name, &d.fingerprint[..16]) } Ok(()) }
         Some("забыть") => {
@@ -108,6 +110,15 @@ async fn serve() -> Result<()> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port))).await
         .with_context(|| format!("порт {} занят", cfg.port))?;
     let router = api::router(app.clone());
+    // One background worker; never wait for updatedb in a search request.
+    tokio::spawn(async {
+        loop {
+            let _ = tokio::task::spawn_blocking(|| {
+                if let Ok(cfg)=Config::load(){search_index::refresh_due(&cfg)}
+            }).await;
+            tokio::time::sleep(search_index::REFRESH).await;
+        }
+    });
     reverse::start(app.clone()).await?;
     println!("Полка работает: порт {}, папок {}", cfg.port, cfg.folders.len());
 
