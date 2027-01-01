@@ -31,7 +31,7 @@ scripts/build-release.sh 2.8
 
 The command runs Rust, synchronization, TLS and provenance regression tests,
 builds a signed ARM64 APK and matching Fedora RPM/archive, checks identities,
-previous Android signing certificate, neutral package ownership/time and private
+previous Android signing certificate, neutral package ownership/time (epoch from last product/package input commit) and private
 build paths, then writes SHA256SUMS. RPMs use header/payload digests (not a GPG publisher signature). Artifacts go to a new
 `release-assets/VERSION/` (no overwrite).
 It neither installs/restarts services nor pushes/tags/publishes GitHub releases.

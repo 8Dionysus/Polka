@@ -20,7 +20,10 @@ rpmhelper="${RPMBUILD_HELPER_DIR:-/usr/lib/rpm}"
 [[ -x "$rpmhelper/check-buildroot" && -x "$rpmhelper/check-files" && -d "$rpmhelper/fileattrs" ]]
 [[ "$(uname -m)" == x86_64 ]]
 dist="${RPM_DIST:-.fc45}"; [[ "$dist" =~ ^\.fc[0-9]+$ ]]
-epoch="$(git show -s --format=%ct HEAD)"; export SOURCE_DATE_EPOCH="$epoch"
+# Last actual product/package input change, not a release-tool-only commit:
+# avoid rebuilding native dependencies just because the release script changed.
+epoch="$(git log -1 --format=%ct -- ноутбук телефон metrics fedora)"
+[[ "$epoch" =~ ^[0-9]+$ ]]; export SOURCE_DATE_EPOCH="$epoch"
 release="$root/release-assets/$version"; mkdir -p "$root/release-assets"
 [[ ! -e "$release" ]] || { echo 'Refusing to overwrite existing verified release directory.' >&2; exit 1; }
 out="$(mktemp -d "$root/release-assets/.stage-$version-XXXXXX")"
