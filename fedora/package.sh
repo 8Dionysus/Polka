@@ -14,5 +14,7 @@ install -m755 "$1" "$here/polka-desktop" "$here/install.sh" "$tmp/$name/"
 # Normalize the binary's name for the desktop entry and installer.
 test "$(basename "$1")" = polka || mv "$tmp/$name/$(basename "$1")" "$tmp/$name/polka"
 install -m644 "$here/polka.desktop" "$here/polka.svg" "$here/polka-sync.service" "$tmp/$name/"
-tar -C "$tmp" -czf "$out/$name.tar.gz" "$name"
+epoch="${SOURCE_DATE_EPOCH:-0}"
+case "$epoch" in *[!0-9]*|'') exit 2;; esac
+tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -C "$tmp" -cf - "$name" | gzip -n > "$out/$name.tar.gz"
 printf '%s\n' "$out/$name.tar.gz"
