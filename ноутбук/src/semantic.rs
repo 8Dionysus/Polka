@@ -1,6 +1,7 @@
 //! Owner-configured, read-only semantic candidates from the existing Abyss
-//! provenance engine. Never starts a model, sends artifact bodies or exposes
-//! the local Unix socket. No settings supplied by a remote phone.
+//! provenance engine. Optional owner-approved lazy local model, no artifact
+//! bodies or exposed socket. No settings supplied by a remote phone.
+#[path="semantic_runtime.rs"]mod runtime;
 use anyhow::{Context,Result,bail};
 use rustix::{fs::{self as rfs,CWD,OFlags,Mode,ResolveFlags},fd::OwnedFd,process::{self,Resource,Rlimit}};
 use serde::{Serialize,Deserialize};
@@ -15,7 +16,7 @@ static BUSY:Mutex<()>=Mutex::new(());
 struct Stamp{dev:u64,ino:u64,size:u64,mtime:i64,mtime_ns:i64,ctime:i64,ctime_ns:i64}
 impl Stamp{fn of(m:&fs::Metadata)->Self{Self{dev:m.dev(),ino:m.ino(),size:m.len(),mtime:m.mtime(),mtime_ns:m.mtime_nsec(),ctime:m.ctime(),ctime_ns:m.ctime_nsec()}}}
 #[derive(Serialize,Deserialize,PartialEq,Eq)]
-struct Settings{root:PathBuf,index:PathBuf,binary:PathBuf,socket:PathBuf,model_id:String,index_stamp:Stamp,binary_stamp:Stamp,indexed:Option<u32>,observations:Option<u32>}
+struct Settings{root:PathBuf,index:PathBuf,binary:PathBuf,socket:PathBuf,model_id:String,index_stamp:Stamp,binary_stamp:Stamp,indexed:Option<u32>,observations:Option<u32>,#[serde(default,skip_serializing_if="Option::is_none")]lazy:Option<runtime::Lazy>}
 fn uid()->u32{process::geteuid().as_raw()}
 fn open_path(p:&Path,flags:OFlags)->Result<OwnedFd>{
  if !p.is_absolute()||p.components().any(|c|matches!(c,Component::ParentDir|Component::CurDir)){bail!("требуется абсолютный путь без переходов")}
@@ -78,7 +79,10 @@ pub fn configure(args:&[String],cfg:&Config)->Result<()>{
   let b=v["registry_observations"].as_u64().filter(|n|*n<=10_000&&*n>=a).context("нет объёма наблюдений")?;
   (Some(a as u32),Some(b as u32))
  }else{(None,None)};
- let settings=Settings{root,index,binary:bin,socket:sock,model_id:model.to_owned(),index_stamp,binary_stamp,indexed,observations};
+ let settings=Settings{root,index,binary:bin,socket:sock,model_id:model.to_owned(),index_stamp,binary_stamp,indexed,observations,lazy:None};
+ save(&settings)
+}
+fn save(settings:&Settings)->Result<()>{
  let dir=config_dir(true)?;let mut tmp=tempfile::NamedTempFile::new_in(&dir)?;
  tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
  tmp.write_all(&serde_json::to_vec_pretty(&settings)?)?;tmp.as_file().sync_all()?;
@@ -91,6 +95,14 @@ fn load()->Result<Settings>{
  if !model_ok(&cfg.model_id)||cfg.indexed.is_some_and(|n|n>10_000)||cfg.observations.is_some_and(|n|n>10_000){bail!("неверная настройка смыслового индекса")}
  Ok(cfg)
 }
+pub fn configure_lazy(runtime:&Path,model:&Path)->Result<()>{
+ let mut c=load()?;runtime::configure(&mut c,runtime,model)?;save(&c)
+}
+pub fn external()->Result<()>{
+ let mut c=load()?;c.lazy=None;save(&c)
+}
+pub fn reap_idle(shelf:&Shelf){runtime::reap(shelf)}
+pub fn stop_runtime(){runtime::stop()}
 pub fn disable()->Result<()>{
  let dir=config_dir(false)?;let config=dir.join("config.json");
  owner_file(&config,OUTPUT)?;fs::remove_file(config)?;fs::File::from(private_dir(&dir)?).sync_all()?;Ok(())
@@ -121,7 +133,7 @@ fn candidate(shelf:&Shelf,spot:&Spot<'_>,root:&Path,path:&str)->Option<Entry>{
  shelf.at(&format!("{parent}/{name}")).ok()?;
  Some(Entry{name:name.clone(),kind:Kind::of(&name) as i32,size:meta.len(),mtime:mtime_ms(&meta),count:0,parent})
 }
-fn call(c:&Settings,fd:&fs::File,q:&str)->Result<serde_json::Value>{
+fn call(c:&Settings,fd:&fs::File,q:&str,socket:&Path)->Result<serde_json::Value>{
  // Anonymous bounded output file; no query or response retained on disk.
  // The executable is pinned to the already inspected FD, not a swapped path.
  use std::os::fd::AsRawFd;
@@ -129,7 +141,7 @@ fn call(c:&Settings,fd:&fs::File,q:&str)->Result<serde_json::Value>{
  let mut output=tempfile::tempfile()?;
  let mut cmd=Command::new("timeout");
  cmd.args(["--kill-after=1s","12s"]).arg(binary).arg("semantic-find").arg(&c.index).arg(&c.root).arg(q)
-   .arg("--socket").arg(&c.socket).arg("--model-id").arg(&c.model_id).args(["--limit","20"])
+   .arg("--socket").arg(socket).arg("--model-id").arg(&c.model_id).args(["--limit","20"])
    .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::from(output.try_clone()?));
  unsafe{cmd.pre_exec(||{
   let cap=process::getrlimit(Resource::Fsize).maximum.map_or(OUTPUT,|x|x.min(OUTPUT));
@@ -154,11 +166,16 @@ pub fn find(shelf:&Shelf,addr:&str,q:&str)->SemanticListing{
   // Coverage receipt is tied to the exact index file at owner configuration.
   if index_stamp==c.index_stamp{r.indexed=c.indexed;r.observations=c.observations}
   let bin=binary(&c.binary)?;if Stamp::of(&bin.metadata()?)!=c.binary_stamp{bail!("изменился файл движка")}
-  if socket(&c.socket,true).is_err(){
-   r.message="Приватный Unix-сокет модели недоступен. Запустите локальную модель на ноутбуке.".into();bail!("сокет недоступен")
-  }
   let pinned=root_fd(&c.root,shelf)?;let before=rfs::fstat(&pinned)?;
-  let v=call(&c,&bin,q)?;let items=valid_result(&v,&c)?;
+  let socket=runtime::socket_for(&c).map_err(|e|{
+   r.message=if c.lazy.is_some(){eprintln!("Смысловой runtime: {e}");"Локальная модель не запустилась или закреплённый файл изменился. Проверьте настройку на ноутбуке.".into()}else{"Приватный Unix-сокет модели недоступен. Запустите локальную модель на ноутбуке.".into()};
+   e
+  })?;
+  let response=call(&c,&bin,q,&socket);
+  // Touch the last-used timestamp even after a failed bounded query; stamp
+  // mismatch aborts the response rather than accepting a swapped model.
+  runtime::finish(&c)?;
+  let v=response?;let items=valid_result(&v,&c)?;
   let root_now=root_fd(&c.root,shelf)?;let after=rfs::fstat(&root_now)?;
   if Stamp::of(&owner_file(&c.index,MAX_INDEX)?.metadata()?)!=index_stamp{
    r.indexed=None;r.observations=None;bail!("индекс изменился во время поиска")
@@ -198,8 +215,8 @@ pub fn find(shelf:&Shelf,addr:&str,q:&str)->SemanticListing{
   let script=t.path().join("fake-core");fs::write(&script,format!("#!/bin/sh\nprintf '%s' '{}'\n",fixture)).unwrap();
   fs::set_permissions(&script,fs::Permissions::from_mode(0o700)).unwrap();
   let f=binary(&script).unwrap();let stamp=Stamp::of(&f.metadata().unwrap());
-  let cfg=Settings{root,index:t.path().join("index"),binary:script,socket:t.path().join("sock"),model_id:model,index_stamp:stamp.clone(),binary_stamp:stamp,indexed:None,observations:None};
-  let output=call(&cfg,&f,"fixture").unwrap();assert_eq!(output,fixture);
+  let cfg=Settings{root,index:t.path().join("index"),binary:script,socket:t.path().join("sock"),model_id:model,index_stamp:stamp.clone(),binary_stamp:stamp,indexed:None,observations:None,lazy:None};
+  let output=call(&cfg,&f,"fixture",&cfg.socket).unwrap();assert_eq!(output,fixture);
   assert!(valid_result(&output,&cfg).unwrap().is_empty());
  }
 }

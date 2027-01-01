@@ -143,19 +143,30 @@ The ordinary name/path search is unchanged. In Android search, tap **Найти
 replacing lexical hits or showing artifact-content previews automatically.
 The paired phone uses the existing authenticated TLS service; it cannot
 change the configuration, trigger model downloads or access the model socket.
+The owner can optionally allow a fixed local runtime to start on demand.
 
 On Fedora, the owner first builds a private metadata-only index using
 Abyss Provenance Core 0.6.x and configures an already shared subtree:
 
     polka смысл ROOT INDEX BINARY SOCKET sha256:MODEL [BUILD_RECEIPT_JSON]
+    polka смысл lazy /absolute/llama-server /absolute/model.gguf
+    polka смысл external
     polka смысл выключить
 
 All paths absolute, no symlink components. Index and optional build receipt
 are owner 0600 non-linked regular files in private 0700 parents. The binary
 must be owner/root executable, not writable by others, and is pinned by file
 identity. The socket is an owner Unix socket in a private 0700 parent;
-its runtime is started/stopped only by the owner, not Polka. A missing socket
-reports unavailable. No TCP socket is exposed. Config is stored privately in
+external mode uses the runtime started/stopped by the owner, and a missing
+socket reports unavailable. An explicit owner `lazy` opt-in hashes the local
+GGUF against the already configured model SHA256 (up to 2 GiB), records exact
+model and runtime file stamps, and runs the verified EmbeddingGemma2 arguments
+with a new private Unix socket directory per launch. No service-boot launch;
+the first semantic request has a 10-second health deadline. One owned child
+is reused and stopped/waited after ~90 seconds idle, when configuration/share
+is removed or when Polka stops. The existing systemd service handles process
+group cleanup on abnormal termination. External sockets/processes are not
+removed. No TCP socket or download arguments. Config is stored privately in
 Polka's state directory. The optional owner-supplied semantic-build JSON
 receipt is bound to the registered index fingerprint: exact index counts
 are displayed only while that fingerprint matches; otherwise the coverage
