@@ -112,6 +112,6 @@ Polka never creates or edits this config. No audit runs until requested. The rep
 never raw paths, hashes or artifact content; the application does not upload
 or save it. Counts are local corpus information, not a public report.
 
-[Download Polka 2.10 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.10): live search includes visible mounted disks and Btrfs subvolumes, without changing shares. Android product code unchanged. Search remains bounded and the index may lag; phone validation remains open.
+[Download Polka 2.10 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.10): search matches relative paths as well as file names and includes visible mounted disks and Btrfs subvolumes, without changing shares. Android product code unchanged. Search remains bounded and the index may lag; phone validation remains open.
 
 Current source: **2.10 preview**. The project is under active development.

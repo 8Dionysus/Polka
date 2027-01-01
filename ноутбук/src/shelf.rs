@@ -170,7 +170,7 @@ impl Shelf {
             areas.retain(|p| roots.insert(p.clone()) && p.strip_prefix(&spot.root.path).ok().is_some_and(|rel| {
                 Spot { root: spot.root, rel: rel.into() }.dir().is_ok()
             }));
-            (walk(&areas, &words), index.join().unwrap_or_default())
+            (walk(&areas, &base, &words), index.join().unwrap_or_default())
         });
         let mut seen = std::collections::HashSet::new();
         let mut hits: Vec<_> = live.into_iter().chain(index).filter(|p| seen.insert(p.clone())).filter_map(|p| {
@@ -183,7 +183,8 @@ impl Shelf {
             let buried = up.components().filter(|c| c.as_os_str().as_bytes().first() == Some(&b'.')).count().min(1)
                 + up.starts_with("/abyss/Backups") as usize * 2 + up.components().any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "target" | "__pycache__"))) as usize;
             let rank = order.iter().enumerate().filter(|(_, o)| up.starts_with(o)).max_by_key(|(_, o)| o.as_os_str().len()).map_or(99, |(i, _)| i);
-            Some(((buried, !fold(&name).starts_with(&words[0]), rank, std::cmp::Reverse(mtime_ms(&m))), Entry {
+            let direct = fold(&name);
+            Some(((buried, !words.iter().all(|w| direct.contains(w)), !direct.starts_with(&words[0]), rank, std::cmp::Reverse(mtime_ms(&m))), Entry {
                 kind: if m.is_dir() { Kind::Folder } else { Kind::of(&name) } as i32,
                 size: if m.is_dir() { 0 } else { m.len() }, mtime: mtime_ms(&m), count: u32::MAX, name,
                 parent: if rel.is_empty() { spot.root.id.clone() } else { format!("{}/{rel}", spot.root.id) },
@@ -277,7 +278,14 @@ fn fold(s: &str) -> String { s.to_lowercase().replace('ё', "е") }
 
 fn indexed(base: &Path, words: &[String]) -> Vec<PathBuf> {
     let mut c = std::process::Command::new("plocate");
-    c.args(["-i", "-b", "-0", "-l", "6000", "--"]);
+    c.args(["-i", "-0", "-l", "6000", "--"]);
+    // Ограничим индекс выбранной папкой до ограничения числа ответов.
+    if base != Path::new("/") {
+        let mut scope = String::new();
+        for ch in base.to_string_lossy().chars() { if matches!(ch, '*' | '?' | '[' | ']' | '\\') { scope.push('\\'); } scope.push(ch); }
+        scope.push_str("/*");
+        c.arg(scope);
+    }
     // «отчет» должен найти и «отчёт»; служебные знаки шаблона в запросе — просто буквы.
     for w in words {
         let mut p = String::from("*");
@@ -287,10 +295,17 @@ fn indexed(base: &Path, words: &[String]) -> Vec<PathBuf> {
     }
     let Ok(out) = c.stderr(std::process::Stdio::null()).output() else { return vec![] };
     out.stdout.split(|b| *b == 0).filter_map(|p| std::str::from_utf8(p).ok()).map(PathBuf::from)
-        .filter(|p| p.starts_with(base) && p != base && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| { let n = fold(n); words.iter().all(|w| n.contains(w.as_str())) })).collect()
+        .filter(|p| path_matches(p, base, words)).collect()
 }
 
-fn walk(areas: &[PathBuf], words: &[String]) -> Vec<PathBuf> {
+/// Ищем по имени и пути относительно выбранной папки, не по содержимому файла.
+fn path_matches(path: &Path, base: &Path, words: &[String]) -> bool {
+    path != base && path.strip_prefix(base).ok().and_then(Path::to_str).is_some_and(|p| {
+        let p = fold(p); words.iter().all(|w| p.contains(w))
+    })
+}
+
+fn walk(areas: &[PathBuf], base: &Path, words: &[String]) -> Vec<PathBuf> {
     let Some((first, more)) = areas.split_first() else { return vec![] };
     let mut b = ignore::WalkBuilder::new(first);
     more.iter().for_each(|p| { b.add(p); });
@@ -300,10 +315,7 @@ fn walk(areas: &[PathBuf], words: &[String]) -> Vec<PathBuf> {
         let tx = tx.clone();
         Box::new(move |e| {
             if Instant::now() > until { return ignore::WalkState::Quit }
-            if let Ok(e) = e && e.depth() > 0 && let Some(n) = e.file_name().to_str() {
-                let n = fold(n);
-                if words.iter().all(|w| n.contains(w.as_str())) { let _ = tx.send(e.into_path()); }
-            }
+            if let Ok(e) = e && path_matches(e.path(), base, words) { let _ = tx.send(e.into_path()); }
             ignore::WalkState::Continue
         })
     });
@@ -395,6 +407,11 @@ mod tests {
         let hits = shelf(t.path()).find("r", "2026 отчет").unwrap().entries;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].parent, "r/x/y");
+        // Название коллекции и имя дочернего файла могут быть совершенно разными.
+        fs::create_dir_all(t.path().join("Коллекция рисунков")).unwrap();
+        fs::write(t.path().join("Коллекция рисунков/001.png"), "").unwrap();
+        let hits = shelf(t.path()).find("r", "коллекция рисунков").unwrap().entries;
+        assert!(hits.iter().any(|e| e.name == "001.png" && e.parent == "r/Коллекция рисунков"));
     }
 
     /// Перенос с диска на диск: /dev/shm и домашний диск — разные файловые системы.
