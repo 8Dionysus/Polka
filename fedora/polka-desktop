@@ -362,6 +362,98 @@ def sync_pair(peer,node,share,remote_path,root,guard=lambda:None):
         atomic_json(state,baseline)
         return stats
 
+# Local-only opt-in provenance. Never expose this whole-registry report through
+# the file sharing service: paired remote peers retain their existing scope.
+AUDIT_COUNTS={
+    "subject_freshness":("fingerprint_current","stale","missing","unsafe_or_unavailable","invalid_record"),
+    "recorded_identity_claims":("unknown","declared","hash_bound_owner_claim","conflicting","other_or_missing"),
+    "fingerprint_current_identity_claims":("unknown","declared","hash_bound_owner_claim","conflicting","other_or_missing"),
+    "recorded_model_fields":("model_field_present","model_unknown"),
+    "recorded_evidence_status":("matches","mismatch","missing","declared_output_path_not_hash_bound","documentation_not_build_attestation","declared_not_verified","observed_reference_not_creator","document_claim_not_hash_bound","other_or_missing"),
+    "evidence_sources":("source_hash_matches","source_hash_mismatch","unsafe_or_unavailable","budget_or_size_limit","changed_during_read","no_hash_bound_source"),
+    "parent_claim_status":("manifest_claim","other_or_missing"),
+    "parent_hash_resolution":("invalid_hash","self_reference","registry_hash_only_noncurrent","registry_hash_fingerprint_current","not_in_registry"),
+    "parent_path_resolution":("declared_path_not_indexed","indexed_target_invalid","indexed_path_hash_mismatch","indexed_path_hash_fingerprint_current","indexed_path_hash_noncurrent","no_safe_declared_path"),
+    "composition_binding_review":("missing_or_invalid_subject_binding","declared_subject_hash_mismatch","source_not_revalidated","subject_not_current","source_rehashed_subject_binding_matches_record"),
+}
+AUDIT_TOTALS=("registry_observations","registry_revisions","audited_observations","invalid_records",
+              "evidence_distinct_files_attempted","evidence_bytes_read","self_references","duplicate_content_hash_groups")
+
+def validate_audit(value,verify):
+    # The display/CLI contract carries only enumerated aggregate counts. Never
+    # pass arbitrary strings, paths or raw engine errors to a window or stdout.
+    if not isinstance(value,dict) or value.get("schema")!="abyss.provenance.evidence-audit/1" or value.get("scope")!="registry_observations":
+        raise RuntimeError("Unsupported evidence report")
+    if value.get("read_only") is not True or any(value.get(k) is not False for k in ("subject_bytes_rehashed","derivation_verified","provider_attestation_verified")):
+        raise RuntimeError("Unsupported evidence safety contract")
+    mode="bounded_source_hash" if verify else "not_requested"
+    if value.get("evidence_verification")!=mode:raise RuntimeError("Unexpected evidence verification mode")
+    def count(n):
+        if type(n) is not int or n<0 or n>2**63-1:raise RuntimeError("Invalid evidence counter")
+        return n
+    out={"schema":value["schema"],"scope":value["scope"],"read_only":True,"subject_bytes_rehashed":False,
+         "derivation_verified":False,"provider_attestation_verified":False,"evidence_verification":mode}
+    for k in AUDIT_TOTALS:out[k]=count(value.get(k))
+    for k,labels in AUDIT_COUNTS.items():
+        rows=value.get(k)
+        if not isinstance(rows,dict) or any(x not in labels for x in rows):raise RuntimeError("Unsupported evidence counter")
+        out[k]={x:count(n) for x,n in rows.items()}
+    if (out["audited_observations"]!=out["registry_observations"] or
+        sum(out["subject_freshness"].values())!=out["audited_observations"] or
+        out["invalid_records"]!=out["subject_freshness"].get("invalid_record",0)):
+        raise RuntimeError("Inconsistent evidence report")
+    return out
+
+def run_local_audit(library,db,root,verify=False):
+    if not all(pathlib.Path(p).is_absolute() for p in (library,db,root)):
+        raise RuntimeError("Choose absolute local library, registry and root")
+    libpath=pathlib.Path(library).resolve(strict=True)
+    dbpath=pathlib.Path(db).resolve(strict=True)
+    rootpath=pathlib.Path(root).resolve(strict=True)
+    if not libpath.is_file() or libpath.stat().st_mode&0o022 or not dbpath.is_file() or not rootpath.is_dir():
+        raise RuntimeError("Local core library, registry or root is unavailable")
+    # This loads native code. Its path must be explicitly supplied by the local
+    # owner; never infer it from registry contents, remote files or phone data.
+    core=ctypes.CDLL(str(libpath))
+    core.abyss_provenance_abi_version.restype=ctypes.c_uint32
+    core.abyss_provenance_abi_version.argtypes=[]
+    if core.abyss_provenance_abi_version()!=1:raise RuntimeError("Unsupported core ABI")
+    audit=core.abyss_provenance_audit_json
+    audit.argtypes=[ctypes.c_char_p,ctypes.c_size_t,ctypes.c_char_p,ctypes.c_size_t]
+    audit.restype=ctypes.c_void_p
+    free=core.abyss_provenance_free_json;free.argtypes=[ctypes.c_void_p];free.restype=None
+    db_bytes=str(dbpath).encode("utf-8")
+    request_bytes=json.dumps({"root":str(rootpath),"verify_evidence":verify}).encode("utf-8")
+    ptr=audit(db_bytes,len(db_bytes),request_bytes,len(request_bytes))
+    if not ptr:raise RuntimeError("Evidence core failed")
+    try:
+        raw=ctypes.string_at(ptr)
+        if len(raw)>65536:raise RuntimeError("Evidence report too large")
+        result=json.loads(raw)
+    finally:free(ptr)
+    if not isinstance(result,dict) or result.get("ok") is not True:raise RuntimeError("Evidence registry unavailable")
+    return validate_audit(result.get("result"),verify)
+
+def evidence_text(report):
+    def counts(key,*pairs):
+        row=report[key];return " · ".join(f"{label} {row.get(state,0)}" for state,label in pairs)
+    lines=[f"Observations  {report['audited_observations']}  ·  Revisions {report['registry_revisions']}",
+           counts("subject_freshness",("fingerprint_current","Fingerprint-current"),("stale","Stale"),("missing","Missing"),("unsafe_or_unavailable","Unavailable"),("invalid_record","Invalid")),
+           "", "Recorded identity claims",
+           counts("recorded_identity_claims",("hash_bound_owner_claim","Hash-bound owner claims"),("declared","Declared"),("unknown","Unknown"),("conflicting","Conflicting"),("other_or_missing","Other")),
+           counts("recorded_model_fields",("model_field_present","Model field present"),("model_unknown","Model unknown")),
+           "", "Component references",
+           counts("parent_hash_resolution",("registry_hash_fingerprint_current","Indexed current hash"),("registry_hash_only_noncurrent","Indexed noncurrent"),("not_in_registry","Unindexed"),("self_reference","Self-reference"),("invalid_hash","Invalid")),
+           f"Duplicate hash groups  {report['duplicate_content_hash_groups']}",
+           "", "Evidence source bytes"]
+    if report["evidence_verification"]=="bounded_source_hash":
+        lines += [counts("evidence_sources",("source_hash_matches","Matches"),("source_hash_mismatch","Mismatch"),("unsafe_or_unavailable","Unavailable"),("no_hash_bound_source","Unbound"),("budget_or_size_limit","Limited"),("changed_during_read","Changed")),
+                  f"Distinct sources attempted {report['evidence_distinct_files_attempted']} · {fmt_bytes(report['evidence_bytes_read'])} read",
+                  counts("composition_binding_review",("source_rehashed_subject_binding_matches_record","Composition binding matches record"),("declared_subject_hash_mismatch","Binding mismatch"),("missing_or_invalid_subject_binding","Missing binding"),("source_not_revalidated","Source not revalidated"),("subject_not_current","Subject not current"))]
+    else:lines.append("Source hashing not requested.")
+    lines += ["", "Fingerprints are not subject-byte verification. Claims and hash links do not establish authorship or derivation."]
+    return "\n".join(lines)
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app,title="Polka")
@@ -372,6 +464,7 @@ class Window(Gtk.ApplicationWindow):
         refresh=Gtk.Button.new_from_icon_name("view-refresh-symbolic");refresh.set_tooltip_text("Refresh");refresh.connect("clicked",lambda *_:self.refresh());hb.pack_end(refresh)
         pair=Gtk.Button(label="Pair");pair.connect("clicked",self.pair);hb.pack_end(pair)
         metrics=Gtk.Button.new_from_icon_name("utilities-system-monitor-symbolic");metrics.set_tooltip_text("System metrics");metrics.connect("clicked",lambda *_:MetricsWindow(self).present());hb.pack_end(metrics)
+        evidence=Gtk.Button.new_from_icon_name("document-properties-symbolic");evidence.set_tooltip_text("Local evidence audit");evidence.connect("clicked",lambda *_:EvidenceWindow(self).present());hb.pack_end(evidence)
         self.send=Gtk.Button.new_from_icon_name("document-send-symbolic");self.send.set_tooltip_text("Send file to this folder");self.send.connect("clicked",self.send_file);hb.pack_end(self.send)
         self.sync=Gtk.Button(label="Sync");self.sync.set_tooltip_text("Synchronize selected phone and Fedora folders");self.sync.connect("clicked",self.choose_sync);hb.pack_end(self.sync)
         pairs=Gtk.Button(label="Pairs");pairs.set_tooltip_text("Manage saved pairs and background synchronization");pairs.connect("clicked",lambda *_:PairsWindow(self).present());hb.pack_end(pairs)
@@ -621,6 +714,61 @@ class MetricsWindow(Gtk.Window):
             return False
         threading.Thread(target=work,daemon=True).start();return True
 
+class EvidenceWindow(Gtk.Window):
+    def __init__(self,parent):
+        super().__init__(title="Polka · Local evidence",transient_for=parent)
+        self.set_default_size(690,530);self.busy=False;self.closed=False
+        box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10,margin_top=20,margin_bottom=20,margin_start=22,margin_end=22)
+        self.set_child(box)
+        box.append(Gtk.Label(label="Local evidence audit",xalign=0,css_classes=["title-1"]))
+        box.append(Gtk.Label(label="Read only · no phone requests, network sharing or automatic scan. Use a trusted local Provenance 0.4+ library.",xalign=0,wrap=True,css_classes=["dim-label"]))
+        self.entries=[]
+        for key,title,folder in (("POLKA_PROVENANCE_CORE_LIB","Trusted core library (.so)",False),("POLKA_PROVENANCE_DB","Registry (.sqlite)",False),("POLKA_PROVENANCE_ROOT","Registry root folder",True)):
+            row=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=6)
+            entry=Gtk.Entry(hexpand=True,placeholder_text=title,text=os.environ.get(key,""))
+            self.entries.append(entry);row.append(entry)
+            button=Gtk.Button(label="Choose…");button.connect("clicked",lambda _,e=entry,f=folder,t=title:self.pick(e,f,t));row.append(button)
+            box.append(row)
+        self.verify=Gtk.CheckButton(label="Recheck evidence source hashes (bounded local reads)")
+        box.append(self.verify)
+        self.run=Gtk.Button(label="Run audit",css_classes=["suggested-action"]);self.run.connect("clicked",self.refresh);box.append(self.run)
+        self.body=Gtk.Label(label="Choose the registry, root and trusted library, then run the audit.",xalign=0,yalign=0,wrap=True,selectable=True)
+        scroll=Gtk.ScrolledWindow(vexpand=True);scroll.set_child(self.body);box.append(scroll)
+        self.connect("close-request",self.close_dialog)
+    def pick(self,entry,folder,title):
+        dialog=Gtk.FileChooserNative.new(title,self,Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN,"Select","Cancel")
+        def response(d,r):
+            if r==Gtk.ResponseType.ACCEPT:
+                p=d.get_file().get_path()
+                if p:entry.set_text(p)
+            d.destroy()
+        dialog.connect("response",response);dialog.show()
+    def close_dialog(self,*_):
+        self.closed=True;return False
+    def refresh(self,*_):
+        if self.closed or self.busy:return
+        library,db,root=(e.get_text().strip() for e in self.entries)
+        if not all((library,db,root)):
+            self.body.set_text("Choose all three local inputs first.");return
+        verify=self.verify.get_active()
+        # Core runs in a separate process with finite timeout. Closing the window
+        # drops the result; it never starts another audit.
+        self.busy=True;self.run.set_sensitive(False);self.body.set_text("Checking registry…")
+        def work():
+            args=[sys.executable,str(pathlib.Path(__file__).resolve()),"--provenance-audit","--library",library,"--db",db,"--root",root]
+            if verify:args.append("--verify-evidence")
+            try:
+                proc=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=30,check=True)
+                result=validate_audit(json.loads(proc.stdout),verify)
+                text=evidence_text(result)
+            except Exception:text="Audit unavailable. Check the selected root, registry and trusted core 0.4+ library."
+            GLib.idle_add(done,text)
+        def done(text):
+            self.busy=False
+            if not self.closed:self.body.set_text(text);self.run.set_sensitive(True)
+            return False
+        threading.Thread(target=work,daemon=True).start()
+
 class App(Gtk.Application):
     def __init__(self):super().__init__(application_id="work.maister.polka.desktop")
     def do_activate(self):
@@ -632,6 +780,17 @@ class App(Gtk.Application):
             Window(self).present()
         else:self.get_active_window().present()
 if __name__=="__main__":
+    if sys.argv[1:2]==["--provenance-audit"]:
+        import argparse
+        parser=argparse.ArgumentParser(description="Read-only local aggregate evidence audit")
+        parser.add_argument("--library",required=True);parser.add_argument("--db",required=True);parser.add_argument("--root",required=True)
+        parser.add_argument("--verify-evidence",action="store_true")
+        args=parser.parse_args(sys.argv[2:])
+        try:print(json.dumps(run_local_audit(args.library,args.db,args.root,args.verify_evidence),sort_keys=True))
+        except Exception:
+            print("Local evidence audit unavailable (requires trusted Provenance core 0.4+, registry and root)",file=sys.stderr)
+            raise SystemExit(1)
+        raise SystemExit(0)
     if sys.argv[1:] in (["--sync-daemon"],["--sync-once"]):
         raise SystemExit(sync_daemon(once="--sync-once" in sys.argv))
     App().run()

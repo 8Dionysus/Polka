@@ -22,11 +22,14 @@ JDK21, Gradle9.9.4, Android SDK37.2 and Build Tools37.0.0. Set:
   never copy credentials into Git or staging. Do not regenerate signing keys.
 - `POLKA_PROVENANCE_ENGINE`: compatible local engine checkout with provenance.py
   and bridge.py, needed for the isolated passport regression.
+- `POLKA_PROVENANCE_CORE_LIB`: trusted local Provenance Core 0.4+ shared library,
+  needed for the synthetic local desktop evidence audit regression. The core
+  is not bundled in the Polka release.
 - Optionally `RPMBUILD_BIN`, `RPMBUILD_HELPER_DIR`, `RPM_DIST` (defaults .fc45), `CARGO_OFFLINE=1`,
   `GRADLE_OFFLINE=1`, `CARGO_BUILD_JOBS`.
 
 ```sh
-scripts/build-release.sh 2.8
+scripts/build-release.sh 2.9
 ```
 
 The command runs Rust, synchronization, TLS and provenance regression tests,

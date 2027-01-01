@@ -12,9 +12,9 @@ A native file browser for accessing and organizing files on a Linux computer ove
 - Local network discovery, automatic route selection, and resumable transfers.
 - Mutual TLS authentication and file operations confined to the folders shared by the host.
 
-## Android ↔ Fedora (2.8 preview)
+## Android ↔ Fedora (2.9 preview)
 
-Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.8-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and optionally enable write access or background sharing. The Fedora application lists phone shares and saves selected files to Downloads/Polka. Explicitly paired folders can synchronize in both directions, preserving conflicting and previous versions rather than overwriting them silently. Deletions are not propagated. See [the sync guide](fedora/SYNC.md) for permission, conflict, and service details.
+Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.9-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and optionally enable write access or background sharing. The Fedora application lists phone shares and saves selected files to Downloads/Polka. Explicitly paired folders can synchronize in both directions, preserving conflicting and previous versions rather than overwriting them silently. Deletions are not propagated. See [the sync guide](fedora/SYNC.md) for permission, conflict, and service details.
 
 For missing desktop dependencies: `sudo dnf install python3-gobject gtk4`. See [release workflow](RELEASES.md).
 
@@ -72,4 +72,31 @@ By default builds target ARM64; use `-Pabi=x86_64` for an x86 emulator. For rele
 
 For remote access, connect both devices to the same private Tailscale network; optional userspace service examples are in [ноутбук/tailscale](ноутбук/tailscale). Keep Polka's normal pairing and TLS protections enabled.
 
-Current source: **2.8 preview**. The project is under active development.
+## Local evidence audit (Fedora, 2.9)
+
+From the desktop window, open the document-properties button. Choose a trusted
+local Provenance Core 0.4+ shared library, the canonical registry SQLite and
+its actual root folder, then explicitly run the audit. These are local inputs;
+the remote file share does not gain access to the registry or global counts.
+Optionally rehash bounded evidence source bytes. Subject fingerprints, recorded
+identity claims, component hash links and source hash results are shown
+separately. None of these is proof of authorship or derivation.
+
+The same read-only route is available without opening a window:
+
+```sh
+polka-desktop --provenance-audit --library /trusted/libabyss_provenance_core.so \
+  --db /authorized/registry.sqlite --root /authorized/studio --verify-evidence
+```
+
+The optional local library is not bundled or downloaded. The caller must choose
+a trusted owner-provided library because native libraries contain executable code.
+For convenience, the desktop entries may be pre-filled using
+`POLKA_PROVENANCE_CORE_LIB`, `POLKA_PROVENANCE_DB` and `POLKA_PROVENANCE_ROOT`.
+No audit runs until requested. The report contains only aggregate counters,
+never raw paths, hashes or artifact content; the application does not upload
+or save it. Counts are local corpus information, not a public report.
+
+[Download Polka 2.9 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.9): Fedora evidence audit; Android product code unchanged, version metadata incremented to keep unified releases. The physical-device validation of new 2.8 synchronization scenarios remains open.
+
+Current source: **2.9 preview**. The project is under active development.

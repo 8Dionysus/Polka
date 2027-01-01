@@ -48,6 +48,9 @@ python3 tests/reverse_smoke.py "$binary"
 python3 tests/background_sync_smoke.py "$binary"
 [[ -n "${POLKA_PROVENANCE_ENGINE:-}" && -r "$POLKA_PROVENANCE_ENGINE/provenance.py" && -r "$POLKA_PROVENANCE_ENGINE/bridge.py" ]] || { echo 'A compatible local provenance engine is required for full regression.' >&2; exit 1; }
 python3 tests/provenance_smoke.py "$binary" "$POLKA_PROVENANCE_ENGINE"
+[[ -n "${POLKA_PROVENANCE_CORE_LIB:-}" && -r "$POLKA_PROVENANCE_CORE_LIB" ]] || { echo 'A trusted local Provenance Core 0.4+ library is required for the desktop audit regression.' >&2; exit 1; }
+python3 tests/provenance_audit_smoke.py "$POLKA_PROVENANCE_CORE_LIB"
+
 # Fedora archive and RPM derive from the same verified host binary.
 fedora/package.sh "$binary" "$version" "$out" >/dev/null
 bundle="$buildroot/bundle"
