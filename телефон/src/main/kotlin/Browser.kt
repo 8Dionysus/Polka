@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 /** Папка на экране. Живёт, пока открыта выше или ниже по пути, и помнит, где вы остановились. */
 class Shelf(val addr: String, val name: String) {
     var entries by mutableStateOf<List<Entry>?>(null)
+    var cachedAt by mutableStateOf(0L)
     var free by mutableStateOf(0L)
     var error by mutableStateOf<String?>(null)
     /** Что появилось, пока папка была на экране: такие строки на миг подсвечиваются. */
@@ -59,6 +60,10 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var query by mutableStateOf<String?>(null); private set
     var hits by mutableStateOf<List<Entry>?>(null); private set
     private var searchJob: Job? = null
+    val library get() = Library(getApplication<Application>())
+    var panel by mutableStateOf<String?>(null)
+    var status by mutableStateOf("")
+    private var owner = Link.laptopId
     private val ahead = object : LinkedHashMap<String, Listing>(64, .75f, true) { override fun removeEldestEntry(e: Map.Entry<String, Listing>) = size > 200 }
 
     fun tell(text: String, action: String? = null, act: (() -> Unit)? = null) { note = Note(text, action, act) }
@@ -68,6 +73,11 @@ class Browser(app: Application) : AndroidViewModel(app) {
     private fun human(e: Throwable) = if (e is Refused) e.message!! else "Ноутбук не отвечает"
 
     suspend fun begin() {
+        if (owner != Link.laptopId) {
+            owner = Link.laptopId
+            ahead.clear(); home = emptyList(); chosen.clear(); carrying = emptyMap()
+            closeSearch(); path.clear(); panel = null
+        }
         if (home.isEmpty()) Link.Memory.roots()?.let(::accept)
         while (true) try { val r = Link.roots(); accept(r); withContext(Dispatchers.IO) { Link.Memory.roots(r) }; return }
         catch (e: CancellationException) { throw e } catch (e: Exception) { delay(2000) }
@@ -79,7 +89,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
 
     fun open(addr: String, name: String, origin: Float = .5f) {
         if (here?.addr == addr) return
-        path += Shelf(addr, name).also { s -> s.origin = origin; (ahead[addr] ?: Link.Memory.load(addr))?.let { show(s, it) } }
+        path += Shelf(addr, name).also { s -> s.origin = origin; (ahead[addr] ?: Link.Memory.load(addr))?.let { show(s, it); s.cachedAt = Link.Memory.time(addr) } }
         closeSearch()
     }
     /** Открыть место целиком, со всеми папками над ним: например, найденное поиском. */
@@ -113,7 +123,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
         while (true) try {
             Link.watch(s.addr).collectLatest {
                 val l = Link.list(s.addr)
-                show(s, l); pause = 300
+                show(s, l); s.cachedAt = 0; pause = 300
                 withContext(Dispatchers.IO) { Link.Memory.save(s.addr, l) }
                 ahead[s.addr] = l
                 // Соседние папки подгружаем заранее: вход в них тогда без ожидания.
@@ -121,6 +131,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
                     l.entries.asSequence().filter { it.isFolder && "${s.addr}/${it.name}" !in ahead }.take(16).toList().forEach { peek("${s.addr}/${it.name}") }
             }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            s.cachedAt = Link.Memory.time(s.addr)
             if (e is Refused) { s.error = e.message; s.entries = null; if (e.code == 404 && canUp && here === s) { up(); tell("Этой папки больше нет"); return } }
             else if (s.entries == null && !Link.online.value) s.error = "Ноутбук не отвечает"
             delay(pause); pause = (pause * 2).coerceAtMost(5000)
@@ -137,16 +148,51 @@ class Browser(app: Application) : AndroidViewModel(app) {
     }
     fun toggleTiles(s: Shelf) { val v = !tiles(s); tiled[s.addr] = v; prefs.edit { putBoolean("g:${s.addr}", v) } }
 
-    fun startSearch() { query = ""; hits = null }
-    fun closeSearch() { searchJob?.cancel(); query = null; hits = null }
+    fun startSearch() { status = ""; query = ""; hits = null }
+    fun closeSearch() { searchJob?.cancel(); query = null; hits = null; status = "" }
     fun search(q: String) {
-        query = q; searchJob?.cancel()
+        query = q; searchJob?.cancel(); status = ""; hits = null
         if (q.isBlank()) { hits = null; return }
         val root = here?.addr ?: ""
         searchJob = viewModelScope.launch {
             delay(60)
-            try { hits = Link.find(root, q).entries } catch (e: CancellationException) { throw e } catch (e: IOException) { tell(human(e)) }
+            try { hits = Link.find(root, q).entries; status = "Быстрый поиск · проверить все папки →" } catch (e: CancellationException) { throw e } catch (e: IOException) { tell(human(e)) }
         }
+    }
+
+    fun thorough(root: String, q: String) {
+        closeSearch()
+        query = q
+        hits = emptyList()
+        status = "Идёт обход…"
+        searchJob = viewModelScope.launch {
+            val results = linkedMapOf<String, Entry>()
+            var last = 0L
+            try {
+                scanFolder(root,q,false).collect { row ->
+                    if (row.has("name") && results.size < 5000) {
+                        val e = row.entry()
+                        results["${e.parent}/${e.name}"] = e
+                    }
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now-last > 250 || row.optBoolean("end")) {
+                        last = now
+                        hits = results.values.toList()
+                    }
+                    if (row.has("visited")) {
+                        val lead = if (row.optBoolean("end")) "Совпадений: ${row.getLong("hits")}" else "Идёт обход"
+                        status = "$lead · просмотрено ${row.getLong("visited")} · пропущено ${row.getLong("skipped")}" +
+                            if (results.size == 5000) " · показаны первые 5000" else ""
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+              catch (e: Exception) { status = "Обход не завершён · ${e.message}" }
+        }
+    }
+
+    fun undo(row: org.json.JSONObject) = attempt {
+        library.undo(row)
+        tell("Операция отменена")
     }
 
     fun toggle(addr: String, e: Entry) { if (chosen.remove(addr) == null) chosen[addr] = e }
@@ -154,20 +200,21 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun rename(addr: String, e: Entry, name: String) = attempt {
         Link.op("rename", addr, name.trim()); chosen.clear()
         val up = addr.substringBeforeLast('/')
-        tell("Переименовано", "Вернуть") { attempt { Link.op("rename", "$up/${name.trim()}", e.name) } }
+        val row = library.record("rename",addr,"$up/${name.trim()}")
+        tell("Переименовано", "Вернуть") { undo(row) }
     }
     private suspend fun haul(op: String, addr: String, to: String, title: String): String {
         var id: Long? = null
         try { return Link.haul(op, addr, to) { d, t -> id = Transfers.within(id, title, d, t) } } finally { id?.let(Transfers::gone) }
     }
     fun trash(what: Map<String, Entry>) = attempt {
-        val gone = ArrayList<Pair<String, String>>()
-        try { for (a in what.keys.toList()) gone += a to haul("trash", a, "", "В корзину: ${what[a]!!.name}") } finally {
+        val gone = ArrayList<Pair<String, org.json.JSONObject>>()
+        try { for (a in what.keys.toList()) gone += a to library.record("trash",a,haul("trash", a, "", "В корзину: ${what[a]!!.name}")) } finally {
             chosen.clear()
             hits = hits?.filterNot { h -> gone.any { it.first == "${h.parent}/${h.name}" } }
             if (gone.isNotEmpty()) {
                 val text = if (gone.size == 1) "«${what[gone[0].first]!!.name}» в корзине" else "${plural(gone.size, "вещь", "вещи", "вещей")} в корзине"
-                tell(text, "Вернуть") { attempt { gone.forEach { (a, slot) -> haul("restore", a, slot, "Возвращаю ${a.substringAfterLast('/')}") } } }
+                tell(text, "Вернуть") { attempt { gone.forEach { (_, row) -> library.undo(row) } } }
             }
         }
     }
@@ -178,20 +225,18 @@ class Browser(app: Application) : AndroidViewModel(app) {
         if (incoming.isNotEmpty()) { Transfers.upload(getApplication(), incoming, s.addr); incoming = emptyList(); return }
         val load = carrying; carrying = emptyMap()
         attempt {
-            val moved = ArrayList<Pair<String, String>>()
+            val moved = ArrayList<org.json.JSONObject>()
             try {
-                load.forEach { (a, e) ->
-                    if (keep) moved += a to haul("copy", a, s.addr, "Копирую ${e.name}")
-                    else if (a.substringBeforeLast('/') != s.addr) moved += a to haul("move", a, s.addr, "Переношу ${e.name}")
+                load.forEach { (a,e) ->
+                    if (!keep && a.substringBeforeLast('/') == s.addr) return@forEach
+                    val op = if (keep) "copy" else "move"
+                    val n = haul(op,a,s.addr,e.name)
+                    moved += library.record(op,a,"${s.addr}/$n")
                 }
             } finally {
-                if (moved.isNotEmpty() && keep) tell("Скопировано: ${moved.size}", "Убрать копию") { attempt { moved.forEach { (_, n) -> haul("trash", "${s.addr}/$n", "", n) } } }
-                else if (moved.isNotEmpty()) tell("Перенесено: ${moved.size}", "Вернуть") {
-                    attempt { moved.forEach { (a, n) ->
-                        val up = a.substringBeforeLast('/'); val was = a.substringAfterLast('/')
-                        val back = haul("move", "${s.addr}/$n", up, "Возвращаю $was")
-                        if (back != was) Link.op("rename", "$up/$back", was)
-                    } }
+                if (moved.isNotEmpty()) {
+                    val label = if (keep) "Скопировано" else "Перенесено"
+                    tell("$label: ${moved.size}", "Вернуть") { attempt { moved.forEach { library.undo(it) } } }
                 }
             }
         }

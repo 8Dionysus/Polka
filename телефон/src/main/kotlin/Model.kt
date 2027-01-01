@@ -18,6 +18,8 @@ data class Entry(
     @ProtoNumber(4) val mtime: Long = 0,
     @ProtoNumber(5) val count: Int = 0,
     @ProtoNumber(6) val parent: String = "",
+    @ProtoNumber(7) val identity: String = "",
+    @ProtoNumber(8) val version: String = "",
 ) {
     val hidden get() = name.startsWith('.')
     val isFolder get() = kind == Kind.FOLDER

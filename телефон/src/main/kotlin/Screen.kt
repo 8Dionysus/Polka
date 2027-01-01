@@ -88,6 +88,7 @@ fun Screen(b: Browser) {
     var making by remember { mutableStateOf(false) }
     var originItem by remember { mutableStateOf<Item?>(null) }
     val places = remember { Places() }
+    b.panel?.let { StoragePanel(b,it) }
 
     val life = LocalLifecycleOwner.current
     val here = b.here
@@ -152,7 +153,7 @@ fun Screen(b: Browser) {
                 .drawBehind { drawRect(Brush.verticalGradient(0f to Color.Transparent, .45f to t.ground.copy(.94f), 1f to t.ground)) }
                 .padding(top = 22.dp).navigationBarsPadding().imePadding().padding(horizontal = 12.dp).padding(bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                Moving()
+                Moving(b)
                 NoteBar(b)
                 Bottom(b, here, { making = true }, { naming = it }, { previews = true }, hostMetrics, liveMetrics, bottomVitals, { metricsOpen=true }, { scanning=true }, { originItem=it })
             }
@@ -213,6 +214,13 @@ private fun Home(b: Browser, hostMetrics:State<JSONObject?>, liveMetrics:Boolean
             }
         }
         @Composable fun Title(x: String) = Text(x, Modifier.padding(top = 18.dp, bottom = 6.dp), color = t.soft, fontSize = 14.sp)
+        item("library",whole) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                listOf("marks" to "Полки","offline" to "Офлайн","history" to "История","audit" to "Место","queue" to "Передачи").forEach { (key,label) ->
+                    AssistChip({ b.panel=key },{ Text(label) })
+                }
+            }
+        }
         if (marks.isNotEmpty()) item("marks", whole) { Title("Закладки") }
         items(marks, { "b" + it.addr }, { GridItemSpan(maxLineSpan) }) { p ->
             Row(Modifier.animateItem().fillMaxWidth().clip(RoundedCornerShape(14.dp)).opens(p).padding(vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -250,6 +258,10 @@ private fun Folder(b: Browser, s: Shelf, open: (Item, List<Item>, Float) -> Unit
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Trail(b, s)
+        if (found != null && b.status.isNotBlank())
+            Text(b.status,Modifier.clickable { b.panel="find" }.padding(horizontal=Edge,vertical=6.dp),color=t.accent,fontSize=14.sp)
+        if (found == null && s.cachedAt>0)
+            Text("Сохранённый список · "+moment(s.cachedAt),Modifier.padding(horizontal=Edge),color=t.soft,fontSize=14.sp)
         LazyVerticalGrid(if (tiles) GridCells.Fixed(3) else GridCells.Fixed(1), Modifier.fillMaxSize(), state,
             contentPadding = PaddingValues(start = if (tiles) Edge else 0.dp, end = if (tiles) Edge else 0.dp, bottom = 190.dp),
             horizontalArrangement = Arrangement.spacedBy(if (tiles) 8.dp else 0.dp)) {
@@ -388,6 +400,7 @@ private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit
                     var on by remember { mutableStateOf(false) }
                     Press(Icons.sort, "Порядок") { on = true }
                     DropdownMenu(on, { on = false }, shape = RoundedCornerShape(18.dp)) {
+                        DropdownMenuItem({ Text("Полки и хранилище") },{ on=false; b.panel="marks" })
                         Sort.entries.forEach { o -> DropdownMenuItem({ Text(o.label, fontSize = 16.sp) }, { b.arrange(o); on = false }, trailingIcon = { if (b.sort == o) Icon(Icons.check, null, Modifier.size(20.dp), tint = t.accent) }) }
                         HorizontalDivider(color = t.soft.copy(.2f))
                         DropdownMenuItem({ Text("Скрытые файлы", fontSize = 16.sp) }, { b.toggleHidden(); on = false }, trailingIcon = { if (b.hidden) Icon(Icons.check, null, Modifier.size(20.dp), tint = t.accent) })
@@ -413,6 +426,7 @@ private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit
                     if (b.query.isNullOrEmpty()) Text("Имя или его часть", color = t.soft, fontSize = 16.sp)
                     BasicTextField(b.query ?: "", b::search, Modifier.fillMaxWidth().focusRequester(focus), textStyle = TextStyle(t.ink, 16.sp), singleLine = true, cursorBrush = SolidColor(t.accent))
                 }
+                Press(Icons.sort,"Полный поиск и фильтры",t.accent){keyboard?.hide();b.panel="find"}
                 if(bottomVitals) Press(Icons.metrics, "Показатели системы",t.accent){keyboard?.hide();metrics()}
                 Press(Icons.close, "Закрыть поиск") { b.closeSearch() }
             }
@@ -432,6 +446,7 @@ private fun Bottom(b: Browser, s: Shelf?, make: () -> Unit, name: (Item) -> Unit
                 Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     val sum = held.values.sumOf { it.size }
                     Text("Выбрано: ${held.size}" + if (sum > 0) " · ${size(sum)}" else "", Modifier.weight(1f), fontSize = 15.sp, color = t.soft)
+                    Press(Icons.disk,"Свойства и полки") { b.panel=if (held.size==1) "info" else "marks" }
                     Press(Icons.all, "Выбрать всё") { (b.hits?.map { Item("${it.parent}/${it.name}", it) } ?: s?.entries.orEmpty().filter { b.hidden || !it.hidden }.map { Item("${s!!.addr}/${it.name}", it) }).forEach { b.chosen[it.addr] = it.e } }
                     if(held.size==1 && !files[0].second.isFolder) Press(Icons.doc,"Происхождение") { origin(Item(files[0].first,files[0].second)) }
                     Press(Icons.close, "Снять выбор") { b.chosen.clear() }
@@ -473,12 +488,12 @@ private fun NoteBar(b: Browser) {
 
 /** Идущие передачи: сколько, как быстро, и крестик, который действительно останавливает. */
 @Composable
-private fun Moving() {
+private fun Moving(b: Browser) {
     val t = LocalTones.current
     val l by Transfers.list.collectAsStateWithLifecycle()
     l.takeLast(3).forEach { x -> key(x.id) {
         val part by animateFloatAsState(if (x.finished && x.error == null) 1f else if (x.total > 0) (x.done.toFloat() / x.total).coerceIn(0f, 1f) else 0f, tween(260, easing = LinearEasing), label = "part")
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(t.raised)
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(t.raised).clickable { b.panel="queue" }
             .drawBehind { drawRect((if (x.error != null) t.bad else t.accent).copy(.22f), Offset.Zero, Size(size.width * part, size.height)) }
             .padding(start = 18.dp).heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(if (x.finished && x.error == null) Icons.check else when (x.way) { Way.Down -> Icons.down; Way.Up -> Icons.up; else -> Icons.move }, null, Modifier.size(20.dp), tint = if (x.error != null) t.bad else t.accent)

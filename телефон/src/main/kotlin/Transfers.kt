@@ -40,6 +40,7 @@ import okio.BufferedSink
 /** Одна просьба человека: «скачать это» или «отправить туда». Внутри может быть много файлов. */
 enum class Way { Down, Up, Within }
 data class Batch(val id: Long, val way: Way, val title: String, val done: Long = 0, val total: Long = 0, val speed: Long = 0,
+                 val paused: Boolean = false, val priority: Boolean = false, val limit: Long = 0,
                  val files: Int = 0, val finished: Boolean = false, val error: String? = null)
 
 object Transfers {
@@ -51,6 +52,36 @@ object Transfers {
     private const val PIECE = 256 * 1024
 
     private fun change(id: Long, f: (Batch) -> Batch) = list.update { l -> l.map { if (it.id == id) f(it) else it } }
+    private val nextWrite = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    fun pause(id: Long) = change(id) { it.copy(paused = !it.paused) }
+    fun priority(id: Long) = change(id) { it.copy(priority = !it.priority) }
+    fun limit(id: Long) = change(id) {
+        it.copy(limit = when (it.limit) { 0L -> 1_000_000L; 1_000_000L -> 5_000_000L; else -> 0L })
+    }
+    // Admit batches in order, with three concurrent files inside a batch.
+    private suspend fun awaitTurn(id: Long) {
+        while (true) {
+            val ready = list.value.filter { !it.finished && !it.paused && it.way != Way.Within }
+            if ((ready.firstOrNull { it.priority } ?: ready.firstOrNull())?.id == id) return
+            delay(100)
+        }
+    }
+    // Called on IO or the OkHttp request writer, never on the UI thread.
+    private fun pace(id: Long, bytes: Int) {
+        while (true) {
+            val batch = list.value.firstOrNull { it.id==id } ?: throw IOException("Отменено")
+            if (jobs[id]?.isActive != true) throw IOException("Отменено")
+            if (batch.paused) { Thread.sleep(80); continue }
+            if (batch.limit>0) {
+                val now = SystemClock.elapsedRealtime()
+                val until = nextWrite.compute(id) { _,prev ->
+                    maxOf(now,prev ?: now) + bytes * 1000L / batch.limit
+                } ?: now
+                if (until>now) Thread.sleep(until-now)
+            }
+            return
+        }
+    }
     fun cancel(id: Long) { jobs.remove(id)?.cancel(); list.update { l -> l.filterNot { it.id == id } } }
     fun dismiss(id: Long) = list.update { l -> l.filterNot { it.id == id && it.finished } }
 
@@ -58,7 +89,8 @@ object Transfers {
         val id = ids.incrementAndGet()
         list.update { it + Batch(id, way, title) }
         c.startForegroundService(Intent(c, TransferService::class.java))
-        jobs[id] = scope.launch {
+        val task = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            awaitTurn(id)
             val moved = AtomicLong()
             val clock = launch {
                 var was = 0L; var at = SystemClock.elapsedRealtime(); var smooth = 0.0
@@ -74,9 +106,12 @@ object Transfers {
             val error = try { coroutineScope { work(id, moved) }; null } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { e.message ?: "Не получилось" }
             clock.cancel()
             change(id) { it.copy(done = moved.get(), finished = true, error = error) }
-            jobs.remove(id)
+            jobs.remove(id); nextWrite.remove(id)
             if (error == null) { delay(4000); dismiss(id) }
         }
+        jobs[id] = task
+        task.invokeOnCompletion { jobs.remove(id); nextWrite.remove(id) }
+        task.start()
     }
 
     /** Дело, которое идёт на самом ноутбуке: здесь только показываем его ход. */
@@ -87,7 +122,7 @@ object Transfers {
     }
     fun gone(id: Long) = list.update { l -> l.filterNot { it.id == id } }
 
-    private class Item(val addr: String, val name: String, val folder: String, val size: Long)
+    private class Item(val addr: String, val name: String, val folder: String, val size: Long, val version: String)
 
     fun download(c: Context, what: List<Pair<String, Entry>>) {
         val title = what.singleOrNull()?.second?.name ?: plural(what.size, "файл", "файла", "файлов")
@@ -95,15 +130,15 @@ object Transfers {
             val items = ArrayList<Item>()
             suspend fun gather(addr: String, e: Entry, folder: String) {
                 if (e.isFolder) Link.list(addr).entries.forEach { gather("$addr/${it.name}", it, "$folder/${e.name}") }
-                else items += Item(addr, e.name, folder, e.size)
+                else items += Item(addr, e.name, folder, e.size,e.version)
             }
             what.forEach { (a, e) -> gather(a, e, "") }
             change(id) { it.copy(total = items.sumOf { i -> i.size }, files = items.size) }
-            items.map { async { lanes.withPermit { fetch(c, it, moved) } } }.awaitAll()
+            items.map { async { lanes.withPermit { fetch(c, it, moved,id) } } }.awaitAll()
         }
     }
 
-    private suspend fun fetch(c: Context, item: Item, moved: AtomicLong) {
+    private suspend fun fetch(c: Context, item: Item, moved: AtomicLong,id: Long) {
         val r = c.contentResolver
         val uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, item.name)
@@ -113,6 +148,7 @@ object Transfers {
         try {
             r.openFileDescriptor(uri, "w")!!.use { fd ->
                 java.io.FileOutputStream(fd.fileDescriptor).use { out ->
+                    val hash = java.security.MessageDigest.getInstance("SHA-256")
                     var at = 0L; var tag: String? = null; var tries = 0
                     while (true) try {
                         val q = Request.Builder().url(Link.url("file", "p" to item.addr))
@@ -120,19 +156,27 @@ object Transfers {
                         if (at > 0) { q.header("Range", "bytes=$at-"); tag?.let { q.header("If-Range", it) } }
                         val resp = Link.ask(Link.bulk, q.build())
                         resp.use {
-                            if (at > 0 && it.code != 206) { out.channel.truncate(0); out.channel.position(0); moved.addAndGet(-at); at = 0 }
+                            if (at > 0 && it.code != 206) { hash.reset(); out.channel.truncate(0); out.channel.position(0); moved.addAndGet(-at); at = 0 }
                             tag = it.header("ETag")
                             val src = it.body.byteStream(); val buf = ByteArray(PIECE)
                             runInterruptible {
                                 while (true) {
                                     if (Thread.interrupted()) throw InterruptedException()
                                     val n = src.read(buf); if (n < 0) break
+                                    pace(id,n); hash.update(buf,0,n)
                                     out.write(buf, 0, n); at += n; moved.addAndGet(n.toLong()); tries = 0
                                 }
                             }
                         }
                         break
                     } catch (e: Refused) { throw e } catch (e: IOException) { if (++tries > 6) throw e; delay(500L shl tries.coerceAtMost(4)) }
+                    if (at != item.size) throw IOException("Изменился размер файла")
+                    out.fd.sync()
+                    if (item.version.isNotEmpty()) {
+                        val meta = details(item.addr,true)
+                        if (meta.getString("version")!=item.version || meta.getString("sha256")!=hash.digest().hexDigest())
+                            throw IOException("Файл изменился или SHA-256 не совпадает")
+                    }
                 }
             }
             r.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
@@ -145,7 +189,19 @@ object Transfers {
             change(id) { it.copy(total = all.sumOf { a -> a.second.second ?: 0 }, files = all.size) }
             all.map { (uri, d) -> async { lanes.withPermit {
                 var sent = 0L
-                Link.put(dir, clean(d.first), d.third, d.second, object : RequestBody() {
+                val hash = java.security.MessageDigest.getInstance("SHA-256")
+                runInterruptible {
+                    val buf = ByteArray(PIECE)
+                    (c.contentResolver.openInputStream(uri) ?: throw IOException("Не удалось прочитать файл")).use { src ->
+                        while (true) {
+                            if (Thread.interrupted()) throw InterruptedException()
+                            val n = src.read(buf)
+                            if (n<0) break
+                            hash.update(buf,0,n)
+                        }
+                    }
+                }
+                Link.put(dir, clean(d.first), d.third, d.second, hash.digest().hexDigest(), object : RequestBody() {
                     override fun contentType(): MediaType? = null
                     override fun contentLength() = d.second ?: -1
                     override fun isOneShot() = false
@@ -153,7 +209,7 @@ object Transfers {
                         moved.addAndGet(-sent); sent = 0
                         val buf = ByteArray(PIECE)
                         (c.contentResolver.openInputStream(uri) ?: throw IOException("Файл на телефоне не открылся")).use { src ->
-                            while (true) { val n = src.read(buf); if (n < 0) break; sink.write(buf, 0, n); sent += n; moved.addAndGet(n.toLong()) }
+                            while (true) { val n = src.read(buf); if (n < 0) break; pace(id,n); sink.write(buf, 0, n); sent += n; moved.addAndGet(n.toLong()) }
                         }
                     }
                 })

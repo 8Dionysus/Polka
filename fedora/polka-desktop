@@ -524,6 +524,94 @@ def evidence_text(report):
     lines += ["", "Fingerprints are not subject-byte verification. Claims and hash links do not establish authorship or derivation."]
     return "\n".join(lines)
 
+def storage_inventory():
+    """Never export unshared device names or mountpoints over the phone API."""
+    sections = []
+    for title, command in [
+        ("Устройства и разделы", ["lsblk", "-o", "NAME,TYPE,TRAN,SIZE,FSTYPE,RO,MOUNTPOINTS"]),
+        ("Точки монтирования", ["findmnt", "--real", "-o", "TARGET,SOURCE,FSTYPE,SIZE,AVAIL,VFS-OPTIONS"]),
+        ("Папки, открытые телефону", [str(pathlib.Path(__file__).with_name("polka")), "папки"]),
+    ]:
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=15, text=True, errors="replace")
+            text = result.stdout if result.returncode == 0 else result.stderr
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            text = str(exc)
+        sections.append(title + "\n" + (text.strip() or "—"))
+    return "\n\n".join(sections)
+
+
+class StorageWindow(Gtk.Window):
+    def __init__(self, parent):
+        super().__init__(title="Полка · Хранилища и копии", transient_for=parent)
+        self.set_default_size(870, 580)
+        self.busy = False
+        self.closed = False
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
+        self.set_child(box)
+        box.append(Gtk.Label(label="Обзор хранилищ", xalign=0, css_classes=["title-1"]))
+        box.append(Gtk.Label(label="Обзор не меняет доступ телефона. Для независимой копии выберите другой диск.",
+                             wrap=True, xalign=0))
+        self.source = Gtk.Entry(hexpand=True, placeholder_text="Папка с файлами или готовая копия")
+        self.destination = Gtk.Entry(hexpand=True, placeholder_text="Папка для нового результата")
+        for field, label in [(self.source,"Источник"), (self.destination,"Назначение")]:
+            row = Gtk.Box(spacing=8)
+            row.append(field)
+            choose = Gtk.Button(label=label)
+            choose.connect("clicked", lambda _, f=field: Window.pick(self, True, f.set_text))
+            row.append(choose)
+            box.append(row)
+        buttons = Gtk.Box(spacing=8)
+        for op, label in [("list","Обновить"), ("backup","Создать копию"), ("verify","Проверить"),
+                          ("restore","Восстановить отдельно"), ("snapshot","Снимок Btrfs")]:
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _, action=op: self.run(action))
+            buttons.append(button)
+        box.append(buttons)
+        box.append(Gtk.Label(label="Копируются обычные файлы и папки. Ссылки и специальные файлы прерывают операцию. Снимок остаётся на исходной ФС.",
+                             xalign=0, wrap=True, css_classes=["dim-label"]))
+        self.report = Gtk.TextView(editable=False, monospace=True)
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.set_child(self.report)
+        box.append(scroll)
+        self.connect("close-request", self.close_dialog)
+        self.run("list")
+
+    def close_dialog(self, *_):
+        self.closed = True
+        return False
+
+    def run(self, action):
+        if self.busy:
+            return
+        args = [self.source.get_text()]
+        if action not in ("verify","list"):
+            args.append(self.destination.get_text())
+        if action != "list" and not all(os.path.isabs(p) for p in args):
+            self.report.get_buffer().set_text("Укажите полные пути к папкам.")
+            return
+        self.busy = True
+        self.report.get_buffer().set_text("Выполняется…")
+        def finish(text):
+            self.busy = False
+            if not self.closed:
+                self.report.get_buffer().set_text(text)
+            return False
+        def worker():
+            try:
+                if action == "list":
+                    text = storage_inventory()
+                else:
+                    result = subprocess.run([str(pathlib.Path(__file__).with_name("polka")),action,*args],
+                                            text=True, errors="replace", capture_output=True)
+                    text = result.stdout if not result.returncode else result.stderr
+            except Exception as exc:
+                text = str(exc)
+            GLib.idle_add(finish, text)
+        threading.Thread(target=worker, daemon=True).start()
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app,title="Polka")
@@ -535,6 +623,10 @@ class Window(Gtk.ApplicationWindow):
         pair=Gtk.Button(label="Pair");pair.connect("clicked",self.pair);hb.pack_end(pair)
         metrics=Gtk.Button.new_from_icon_name("utilities-system-monitor-symbolic");metrics.set_tooltip_text("System metrics");metrics.connect("clicked",lambda *_:MetricsWindow(self).present());hb.pack_end(metrics)
         evidence=Gtk.Button.new_from_icon_name("document-properties-symbolic");evidence.set_tooltip_text("Local evidence audit");evidence.connect("clicked",lambda *_:EvidenceWindow(self).present());hb.pack_end(evidence)
+        storage=Gtk.Button.new_from_icon_name("drive-harddisk-symbolic")
+        storage.set_tooltip_text("Хранилища и копии")
+        storage.connect("clicked", lambda *_: StorageWindow(self).present())
+        hb.pack_end(storage)
         self.send=Gtk.Button.new_from_icon_name("document-send-symbolic");self.send.set_tooltip_text("Send file to this folder");self.send.connect("clicked",self.send_file);hb.pack_end(self.send)
         self.sync=Gtk.Button(label="Sync");self.sync.set_tooltip_text("Synchronize selected phone and Fedora folders");self.sync.connect("clicked",self.choose_sync);hb.pack_end(self.sync)
         pairs=Gtk.Button(label="Pairs");pairs.set_tooltip_text("Manage saved pairs and background synchronization");pairs.connect("clicked",lambda *_:PairsWindow(self).present());hb.pack_end(pairs)

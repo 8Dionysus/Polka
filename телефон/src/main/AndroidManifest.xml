@@ -31,6 +31,9 @@
         <activity android:name=".UnlockActivity" android:exported="false" android:theme="@style/Clear" android:excludeFromRecents="true" android:taskAffinity=""/>
         <service android:name=".ReverseShareService" android:foregroundServiceType="dataSync" android:exported="false"/>
         <service android:name=".TransferService" android:foregroundServiceType="dataSync" android:exported="false"/>
+        <provider android:name="androidx.core.content.FileProvider" android:authorities="work.maister.polka.offline" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/offline"/>
+        </provider>
         <provider android:name=".LaptopProvider" android:authorities="work.maister.polka.files" android:exported="true"
             android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
             <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER"/></intent-filter>

@@ -203,8 +203,8 @@ object Link {
             throw IOException("Связь прервалась, ноутбук доделает сам")
         } }
     }
-    suspend fun put(dir: String, name: String, mtime: Long, size: Long?, body: RequestBody): String {
-        val q = buildList { add("p" to dir); add("name" to name); add("mtime" to "$mtime"); size?.let { add("size" to "$it") } }
+    suspend fun put(dir: String, name: String, mtime: Long, size: Long?, sha256: String, body: RequestBody): String {
+        val q = buildList { add("sha256" to sha256); add("p" to dir); add("name" to name); add("mtime" to "$mtime"); size?.let { add("size" to "$it") } }
         val r = ask(bulk, Request.Builder().url(url("file", *q.toTypedArray())).put(body).build())
         return withContext(Dispatchers.IO) { r.use { it.body.string() } }
     }
@@ -226,7 +226,7 @@ object Link {
         val priorRemote = remote
         val newPort = host.substringAfterLast(':').toIntOrNull()?.takeIf { it in 1..65535 } ?: throw Refused(400, "Это не код Полки")
         remote = ""
-        fun use(a: String, p: Int, f: String) { ip = a; port = p; Link.print = f; quick.connectionPool.evictAll() }
+        fun use(a: String, p: Int, f: String) { ip = a; port = p; Link.print = f; quick.connectionPool.evictAll(); bulk.connectionPool.evictAll() }
         use(host.substringBeforeLast(':'), newPort, fp)
         try { ask(quick, Request.Builder().url(url("pair", "token" to token, "name" to "${Build.MANUFACTURER} ${Build.MODEL}")).post(ByteArray(0).toRequestBody()).build()).close() }
         catch (e: Throwable) { remote = priorRemote; use(was.first, was.second, was.third); throw e }
@@ -328,7 +328,8 @@ object Link {
 
     /** Последний виденный состав папки: экран показывает его сразу, не дожидаясь сети. */
     object Memory {
-        private fun file(addr: String) = File(app.cacheDir, "lists/" + MessageDigest.getInstance("SHA-1").digest(addr.toByteArray()).joinToString("") { "%02x".format(it) })
+        private fun file(addr: String) = File(app.cacheDir, "lists/$laptopId/" + MessageDigest.getInstance("SHA-1").digest(addr.toByteArray()).joinToString("") { "%02x".format(it) })
+        fun time(addr: String) = file(addr).lastModified()
         fun load(addr: String): Listing? = runCatching { ProtoBuf.decodeFromByteArray<Listing>(file(addr).readBytes()) }.getOrNull()
         fun save(addr: String, l: Listing) { runCatching { file(addr).apply { parentFile!!.mkdirs() }.writeBytes(ProtoBuf.encodeToByteArray(Listing.serializer(), l)) } }
         fun roots(): Roots? = runCatching { ProtoBuf.decodeFromByteArray<Roots>(file("//").readBytes()) }.getOrNull()
