@@ -17,6 +17,17 @@ grep -Fq "package: name='work.maister.polka'" <<<"$metadata"
 grep -Fq "versionName='$version'" <<<"$metadata"
 grep -Fq "versionCode='$code'" <<<"$metadata"
 grep -Fq "native-code: 'arm64-v8a'" <<<"$metadata"
+# Inspect actual archive entries for owner build paths and obvious private key/credential markers.
+python3 - "$apk" "$HOME" "$root" <<'PYAPK'
+import re,sys,zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    private=[p.encode()+b"/" for p in sys.argv[2:] if p and p!="/"]
+    pattern=re.compile(rb"(?:-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{30,})")
+    for i in z.infolist():
+        if i.filename.startswith(("META-INF/","lib/")) or i.filename.endswith((".dex",".xml")):
+            b=z.read(i)
+            assert not any(p in b for p in private) and not pattern.search(b), "Private marker in APK entry: "+i.filename
+PYAPK
 stage="$(mktemp -d)"; trap 'rm -rf -- "$stage"' EXIT
 python3 - "$tarball" "$version" "$epoch" <<'PY'
 import sys,tarfile

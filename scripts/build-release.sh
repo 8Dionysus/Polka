@@ -70,5 +70,6 @@ install -m644 "${apks[0]}" "$out/Polka-$version-arm64.apk"
 # Validate package identities, normalized metadata, exact binary match and signature.
 scripts/verify-release.sh "$version" "$out" "$epoch" "$dist"
 (cd "$out"; sha256sum "Polka-$version-arm64.apk" "Polka-$version-fedora-x86_64.tar.gz" "polka-$version-1$dist.x86_64.rpm" > SHA256SUMS; sha256sum -c SHA256SUMS)
-mv -T "$out" "$release"
+mv -T --no-clobber "$out" "$release"
+[[ ! -e "$out" ]] || { echo 'Concurrent release output detected; refusing overwrite.' >&2; exit 1; }
 printf 'Verified release assets: %s\n' "$release"
