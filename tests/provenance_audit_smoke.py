@@ -50,10 +50,33 @@ with tempfile.TemporaryDirectory(prefix="polka-audit-") as tmp:
     assert report["composition_binding_review"]=={"source_not_revalidated":1}
     assert "Stale 1" in desktop.evidence_text(report)
     assert digest(db)==db_hash
+    # Owner-only config fills local inputs without executing library or reading
+    # registry. A pinned run uses an already-checked native library descriptor.
+    config_home=root/"config";config_dir=config_home/"polka";config_dir.mkdir(parents=True,mode=0o700)
+    os.environ["XDG_CONFIG_HOME"]=str(config_home)
+    for key in desktop.AUDIT_ENV:os.environ.pop(key,None)
+    cfg=config_dir/"provenance-audit.json"
+    assert desktop.local_audit_defaults()==(("","",""),None,None)
+    pin=digest(LIB);record={"version":1,"library":str(LIB),"db":str(db),"root":str(root),"library_sha256":pin}
+    cfg.write_text(json.dumps(record));cfg.chmod(0o600)
+    defaults,got_pin,notice=desktop.local_audit_defaults()
+    assert defaults==(str(LIB),str(db),str(root)) and got_pin==pin and notice
+    cfg.chmod(0o644);assert desktop.local_audit_defaults()[0]==("","","")
+    cfg.chmod(0o600)
+    renamed=cfg.with_suffix(".old");cfg.rename(renamed);cfg.symlink_to(renamed)
+    assert desktop.local_audit_defaults()[0]==("","","")
+    cfg.unlink();renamed.rename(cfg)
+    original=cfg.read_text();cfg.write_text(original[:-1]+',"root":"/extra"}')
+    assert desktop.local_audit_defaults()[0]==("","","")
+    cfg.write_text(original)
+    proc=subprocess.run(args+["--library-sha256",pin],capture_output=True,check=True,timeout=30)
+    assert json.loads(proc.stdout)["subject_freshness"]=={"stale":1}
+    bad=subprocess.run(args+["--library-sha256","0"*64],capture_output=True,timeout=30)
+    assert bad.returncode!=0 and not bad.stdout and tmp.encode() not in bad.stderr
     if os.environ.get("POLKA_AUDIT_TEST_GUI")=="1":
         # Optional isolated GTK display smoke; only synthetic data is supplied.
-        os.environ.update(POLKA_PROVENANCE_CORE_LIB=str(LIB),POLKA_PROVENANCE_DB=str(db),POLKA_PROVENANCE_ROOT=str(root))
         window=desktop.EvidenceWindow(None);window.present()
+        assert [e.get_text() for e in window.entries]==[str(LIB),str(db),str(root)] and window.library_pin==pin
         assert window.verify.get_active() is False and window.busy is False
         window.verify.set_active(True);window.run.emit("clicked")
         deadline=time.monotonic()+10
@@ -68,4 +91,4 @@ with tempfile.TemporaryDirectory(prefix="polka-audit-") as tmp:
     missing=subprocess.run(args[:3]+[str(root/"nonexistent.so")]+args[4:],capture_output=True)
     assert missing.returncode!=0 and tmp.encode() not in missing.stderr
     assert not missing.stdout
-print("PASS: Polka local evidence CLI -> real C ABI; claims, current/stale, evidence hashes, privacy, read-only; renderer")
+print("PASS: Polka local evidence CLI -> real C ABI; claims, current/stale, evidence hashes, privacy, read-only; owner-only config and pinned library; renderer")

@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Native GTK4 reader for a live phone share. No network listener in the GUI."""
-import json, os, socket, tempfile, threading, subprocess, pathlib, shutil, hashlib, uuid, fcntl, ctypes, sys, time, signal, contextlib
+import json, os, socket, tempfile, threading, subprocess, pathlib, shutil, hashlib, uuid, fcntl, ctypes, sys, time, signal, contextlib, stat
 import gi
 gi.require_version("Gtk","4.0")
 from gi.repository import Gtk, Gio, GLib, Pango
@@ -379,6 +379,76 @@ AUDIT_COUNTS={
 AUDIT_TOTALS=("registry_observations","registry_revisions","audited_observations","invalid_records",
               "evidence_distinct_files_attempted","evidence_bytes_read","self_references","duplicate_content_hash_groups")
 
+AUDIT_ENV=("POLKA_PROVENANCE_CORE_LIB","POLKA_PROVENANCE_DB","POLKA_PROVENANCE_ROOT")
+AUDIT_CONFIG_KEYS={"version","library","db","root","library_sha256"}
+
+def valid_sha256(value):
+    return isinstance(value,str) and len(value)==64 and all(c in "0123456789abcdef" for c in value)
+
+def local_audit_defaults():
+    """Owner-local defaults; this read never loads any executable or registry."""
+    config_home=pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home()/".config")
+    cfg=config_home/"polka"/"provenance-audit.json"
+    fallback=tuple(os.environ.get(k,"") for k in AUDIT_ENV)
+    invalid=(("","",""),None,"Local evidence config ignored: expected an owner-only 0600 regular file with a pinned library SHA-256. Choose inputs manually.")
+    if not config_home.is_absolute():return invalid
+    try:
+        # No symlink or special-file read; fail closed for invalid existing
+        # configurations. Parent must not permit other users to replace entries.
+        parent=cfg.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=os.geteuid() or parent.st_mode&0o022:return invalid
+    except FileNotFoundError:return fallback,None,None
+    except OSError:return invalid
+    try:fd=os.open(cfg,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    except FileNotFoundError:return fallback,None,None
+    except OSError:return invalid
+    try:
+        with os.fdopen(fd,"rb") as f:
+            before=os.fstat(f.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_uid!=os.geteuid() or stat.S_IMODE(before.st_mode)!=0o600 or before.st_size>16384:
+                return invalid
+            raw=f.read(16385);after=os.fstat(f.fileno())
+            if len(raw)>16384 or len(raw)!=before.st_size or (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+                return invalid
+        def unique(pairs):
+            obj={}
+            for k,v in pairs:
+                if k in obj:raise ValueError("duplicate key")
+                obj[k]=v
+            return obj
+        obj=json.loads(raw,object_pairs_hook=unique)
+        if not isinstance(obj,dict) or set(obj)!=AUDIT_CONFIG_KEYS or type(obj.get("version")) is not int or obj["version"]!=1 or not valid_sha256(obj["library_sha256"]):
+            return invalid
+        paths=tuple(obj[k] for k in ("library","db","root"))
+        if not all(isinstance(p,str) and len(p.encode("utf-8"))<=4096 and not any(ord(c)<32 for c in p) and pathlib.Path(p).is_absolute() for p in paths):
+            return invalid
+        return paths,obj["library_sha256"],"Owner-local inputs loaded. Library SHA-256 is checked again when you run the audit."
+    except (OSError,ValueError,UnicodeError):return invalid
+
+@contextlib.contextmanager
+def trusted_audit_library(path,expected_sha):
+    if expected_sha is None:
+        # Manual selection is an explicit trust choice. No default unpinned
+        # library is discovered; conventional system paths are not searched.
+        yield ctypes.CDLL(str(path));return
+    if not valid_sha256(expected_sha):raise RuntimeError("Invalid trusted library pin")
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as f:
+        before=os.fstat(f.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_uid not in (0,os.geteuid()) or before.st_mode&0o022 or before.st_size>128*1024*1024:
+            raise RuntimeError("Untrusted library file")
+        digest=hashlib.sha256();nread=0
+        while chunk:=f.read(65536):
+            nread+=len(chunk)
+            if nread>128*1024*1024:raise RuntimeError("Library exceeds verification budget")
+            digest.update(chunk)
+        after=os.fstat(f.fileno())
+        if nread!=before.st_size or (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns) or digest.hexdigest()!=expected_sha:
+            raise RuntimeError("Trusted core library pin mismatch")
+        # Use the checked descriptor rather than reopening the pathname.
+        # This prevents replacement of the entry between hash and dlopen.
+        yield ctypes.CDLL(f"/proc/self/fd/{f.fileno()}")
+
 def validate_audit(value,verify):
     # The display/CLI contract carries only enumerated aggregate counts. Never
     # pass arbitrary strings, paths or raw engine errors to a window or stdout.
@@ -404,7 +474,7 @@ def validate_audit(value,verify):
         raise RuntimeError("Inconsistent evidence report")
     return out
 
-def run_local_audit(library,db,root,verify=False):
+def run_local_audit(library,db,root,verify=False,library_sha256=None):
     if not all(pathlib.Path(p).is_absolute() for p in (library,db,root)):
         raise RuntimeError("Choose absolute local library, registry and root")
     libpath=pathlib.Path(library).resolve(strict=True)
@@ -414,25 +484,25 @@ def run_local_audit(library,db,root,verify=False):
         raise RuntimeError("Local core library, registry or root is unavailable")
     # This loads native code. Its path must be explicitly supplied by the local
     # owner; never infer it from registry contents, remote files or phone data.
-    core=ctypes.CDLL(str(libpath))
-    core.abyss_provenance_abi_version.restype=ctypes.c_uint32
-    core.abyss_provenance_abi_version.argtypes=[]
-    if core.abyss_provenance_abi_version()!=1:raise RuntimeError("Unsupported core ABI")
-    audit=core.abyss_provenance_audit_json
-    audit.argtypes=[ctypes.c_char_p,ctypes.c_size_t,ctypes.c_char_p,ctypes.c_size_t]
-    audit.restype=ctypes.c_void_p
-    free=core.abyss_provenance_free_json;free.argtypes=[ctypes.c_void_p];free.restype=None
-    db_bytes=str(dbpath).encode("utf-8")
-    request_bytes=json.dumps({"root":str(rootpath),"verify_evidence":verify}).encode("utf-8")
-    ptr=audit(db_bytes,len(db_bytes),request_bytes,len(request_bytes))
-    if not ptr:raise RuntimeError("Evidence core failed")
-    try:
-        raw=ctypes.string_at(ptr)
-        if len(raw)>65536:raise RuntimeError("Evidence report too large")
-        result=json.loads(raw)
-    finally:free(ptr)
-    if not isinstance(result,dict) or result.get("ok") is not True:raise RuntimeError("Evidence registry unavailable")
-    return validate_audit(result.get("result"),verify)
+    with trusted_audit_library(libpath,library_sha256) as core:
+        core.abyss_provenance_abi_version.restype=ctypes.c_uint32
+        core.abyss_provenance_abi_version.argtypes=[]
+        if core.abyss_provenance_abi_version()!=1:raise RuntimeError("Unsupported core ABI")
+        audit=core.abyss_provenance_audit_json
+        audit.argtypes=[ctypes.c_char_p,ctypes.c_size_t,ctypes.c_char_p,ctypes.c_size_t]
+        audit.restype=ctypes.c_void_p
+        free=core.abyss_provenance_free_json;free.argtypes=[ctypes.c_void_p];free.restype=None
+        db_bytes=str(dbpath).encode("utf-8")
+        request_bytes=json.dumps({"root":str(rootpath),"verify_evidence":verify}).encode("utf-8")
+        ptr=audit(db_bytes,len(db_bytes),request_bytes,len(request_bytes))
+        if not ptr:raise RuntimeError("Evidence core failed")
+        try:
+            raw=ctypes.string_at(ptr)
+            if len(raw)>65536:raise RuntimeError("Evidence report too large")
+            result=json.loads(raw)
+        finally:free(ptr)
+        if not isinstance(result,dict) or result.get("ok") is not True:raise RuntimeError("Evidence registry unavailable")
+        return validate_audit(result.get("result"),verify)
 
 def evidence_text(report):
     def counts(key,*pairs):
@@ -723,9 +793,12 @@ class EvidenceWindow(Gtk.Window):
         box.append(Gtk.Label(label="Local evidence audit",xalign=0,css_classes=["title-1"]))
         box.append(Gtk.Label(label="Read only · no phone requests, network sharing or automatic scan. Use a trusted local Provenance 0.4+ library.",xalign=0,wrap=True,css_classes=["dim-label"]))
         self.entries=[]
-        for key,title,folder in (("POLKA_PROVENANCE_CORE_LIB","Trusted core library (.so)",False),("POLKA_PROVENANCE_DB","Registry (.sqlite)",False),("POLKA_PROVENANCE_ROOT","Registry root folder",True)):
+        defaults,self.library_pin,notice=local_audit_defaults()
+        self.configured_library=defaults[0] if self.library_pin else None
+        if notice:box.append(Gtk.Label(label=notice,xalign=0,wrap=True,css_classes=["dim-label"]))
+        for default,(title,folder) in zip(defaults,(("Trusted core library (.so)",False),("Registry (.sqlite)",False),("Registry root folder",True))):
             row=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=6)
-            entry=Gtk.Entry(hexpand=True,placeholder_text=title,text=os.environ.get(key,""))
+            entry=Gtk.Entry(hexpand=True,placeholder_text=title,text=default)
             self.entries.append(entry);row.append(entry)
             button=Gtk.Button(label="Choose…");button.connect("clicked",lambda _,e=entry,f=folder,t=title:self.pick(e,f,t));row.append(button)
             box.append(row)
@@ -747,21 +820,25 @@ class EvidenceWindow(Gtk.Window):
         self.closed=True;return False
     def refresh(self,*_):
         if self.closed or self.busy:return
-        library,db,root=(e.get_text().strip() for e in self.entries)
-        if not all((library,db,root)):
+        library,db,root=(e.get_text() for e in self.entries)
+        if not all(p.strip() for p in (library,db,root)):
             self.body.set_text("Choose all three local inputs first.");return
         verify=self.verify.get_active()
+        # Editing the configured library to another path is a manual trust
+        # choice; keeping its path always preserves the configured pin.
+        pin=self.library_pin if library==self.configured_library else None
         # Core runs in a separate process with finite timeout. Closing the window
         # drops the result; it never starts another audit.
         self.busy=True;self.run.set_sensitive(False);self.body.set_text("Checking registry…")
         def work():
             args=[sys.executable,str(pathlib.Path(__file__).resolve()),"--provenance-audit","--library",library,"--db",db,"--root",root]
             if verify:args.append("--verify-evidence")
+            if pin:args.extend(("--library-sha256",pin))
             try:
                 proc=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=30,check=True)
                 result=validate_audit(json.loads(proc.stdout),verify)
                 text=evidence_text(result)
-            except Exception:text="Audit unavailable. Check the selected root, registry and trusted core 0.4+ library."
+            except Exception:text="Audit unavailable. Check the root, registry and trusted library. If the library changed, review and update its pin." if pin else "Audit unavailable. Check the selected root, registry and trusted core 0.4+ library."
             GLib.idle_add(done,text)
         def done(text):
             self.busy=False
@@ -784,9 +861,9 @@ if __name__=="__main__":
         import argparse
         parser=argparse.ArgumentParser(description="Read-only local aggregate evidence audit")
         parser.add_argument("--library",required=True);parser.add_argument("--db",required=True);parser.add_argument("--root",required=True)
-        parser.add_argument("--verify-evidence",action="store_true")
+        parser.add_argument("--verify-evidence",action="store_true");parser.add_argument("--library-sha256")
         args=parser.parse_args(sys.argv[2:])
-        try:print(json.dumps(run_local_audit(args.library,args.db,args.root,args.verify_evidence),sort_keys=True))
+        try:print(json.dumps(run_local_audit(args.library,args.db,args.root,args.verify_evidence,args.library_sha256),sort_keys=True))
         except Exception:
             print("Local evidence audit unavailable (requires trusted Provenance core 0.4+, registry and root)",file=sys.stderr)
             raise SystemExit(1)

@@ -91,9 +91,24 @@ polka-desktop --provenance-audit --library /trusted/libabyss_provenance_core.so 
 
 The optional local library is not bundled or downloaded. The caller must choose
 a trusted owner-provided library because native libraries contain executable code.
-For convenience, the desktop entries may be pre-filled using
-`POLKA_PROVENANCE_CORE_LIB`, `POLKA_PROVENANCE_DB` and `POLKA_PROVENANCE_ROOT`.
-No audit runs until requested. The report contains only aggregate counters,
+For convenience, the desktop entries can be populated with an optional
+owner-created `${XDG_CONFIG_HOME:-$HOME/.config}/polka/provenance-audit.json`.
+It must be a regular file owned by the local user with exact `0600` permissions,
+in a user-owned directory without group/other write access. The configuration
+contains only explicit local paths and a lowercase SHA-256 pin for the trusted
+library:
+
+```json
+{"version":1,"library":"/trusted/libabyss_provenance_core.so","db":"/authorized/registry.sqlite","root":"/authorized/studio","library_sha256":"<64 lowercase hexadecimal characters>"}
+```
+
+The pin is checked before loading the configured library through its validated
+descriptor. Changed packages need a new reviewed pin; an invalid config is
+ignored without automatic fallback. Manual entry and selection remain available;
+if there is no config, `POLKA_PROVENANCE_CORE_LIB`, `POLKA_PROVENANCE_DB`
+and `POLKA_PROVENANCE_ROOT` can pre-fill the manual inputs. An explicit manual
+library is an owner trust choice; the CLI accepts `--library-sha256` to pin it.
+Polka never creates or edits this config. No audit runs until requested. The report contains only aggregate counters,
 never raw paths, hashes or artifact content; the application does not upload
 or save it. Counts are local corpus information, not a public report.
 
