@@ -160,8 +160,16 @@ impl Shelf {
         let order: Vec<PathBuf> = places::list(self).into_iter().filter(|p| p.role != crate::proto::Role::Disk as i32).map(|p| p.path.into()).collect();
         let (live, index) = std::thread::scope(|s| {
             let index = s.spawn(|| indexed(&base, &words));
-            // На всём ноутбуке живой обход ограничен главными папками.
-            let areas: Vec<PathBuf> = if base == Path::new("/") { order.iter().skip(1).take(5).cloned().collect() } else { vec![base.clone()] };
+            // Обход ограничен временем и явно открытым корнем. Подключённые диски и
+            // вложенные подтома получают собственные точки старта: same_file_system
+            // иначе не переходит границу st_dev, в том числе внутри одного Btrfs SSD.
+            let mut areas: Vec<PathBuf> = places::search_mounts(&base);
+            if base == Path::new("/") { areas.extend(order.iter().skip(1).take(5).cloned()); }
+            else { areas.insert(0, base.clone()); }
+            let mut roots = std::collections::HashSet::new();
+            areas.retain(|p| roots.insert(p.clone()) && p.strip_prefix(&spot.root.path).ok().is_some_and(|rel| {
+                Spot { root: spot.root, rel: rel.into() }.dir().is_ok()
+            }));
             (walk(&areas, &words), index.join().unwrap_or_default())
         });
         let mut seen = std::collections::HashSet::new();

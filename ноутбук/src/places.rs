@@ -26,8 +26,8 @@ fn bookmarks() -> Vec<(PathBuf, String)> {
     }).collect()
 }
 
-/// Настоящие диски, по одному разу каждый: подтома btrfs и загрузочные разделы человеку не нужны.
-fn disks() -> Vec<PathBuf> {
+/// Настоящие диски и их точки монтирования; виртуальные и системные служебные ФС исключены.
+fn disk_mounts() -> Vec<(String, PathBuf)> {
     let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mut found: Vec<(String, PathBuf)> = text.lines().filter_map(|l| {
         let (left, right) = l.split_once(" - ")?;
@@ -38,9 +38,26 @@ fn disks() -> Vec<PathBuf> {
         real.then(|| (src.to_owned(), path))
     }).collect();
     found.sort_by_key(|x| x.1.as_os_str().len());
+    found
+}
+
+/// В обзоре один диск, в поиске — каждая видимая точка монтирования под выбранным корнем.
+/// Btrfs-подтома могут иметь отдельный st_dev, даже на том же устройстве.
+fn disks() -> Vec<PathBuf> {
+    let mut found = disk_mounts();
     let mut seen = Vec::new();
     found.retain(|x| !seen.contains(&x.0) && { seen.push(x.0.clone()); true });
     found.into_iter().map(|x| x.1).collect()
+}
+
+pub fn search_mounts(base: &Path) -> Vec<PathBuf> {
+    disk_mounts().into_iter().filter_map(|(_, path)| {
+        let rel = path.strip_prefix(base).ok()?;
+        if rel.as_os_str().is_empty() || rel.components().any(|c| c.as_os_str().as_encoded_bytes().starts_with(b".")) { return None }
+        // Для глобального поиска оставляем пользовательские диски, а не системные bind-точки.
+        if base == Path::new("/") && (path.starts_with("/usr") || path.starts_with("/etc") || path.starts_with("/home")) { return None }
+        Some(path)
+    }).collect()
 }
 
 pub fn list(shelf: &Shelf) -> Vec<Place> {

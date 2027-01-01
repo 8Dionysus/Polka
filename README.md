@@ -12,9 +12,9 @@ A native file browser for accessing and organizing files on a Linux computer ove
 - Local network discovery, automatic route selection, and resumable transfers.
 - Mutual TLS authentication and file operations confined to the folders shared by the host.
 
-## Android ↔ Fedora (2.9 preview)
+## Android ↔ Fedora (2.10 preview)
 
-Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.9-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and optionally enable write access or background sharing. The Fedora application lists phone shares and saves selected files to Downloads/Polka. Explicitly paired folders can synchronize in both directions, preserving conflicting and previous versions rather than overwriting them silently. Deletions are not propagated. See [the sync guide](fedora/SYNC.md) for permission, conflict, and service details.
+Download the Fedora RPM or desktop archive from the [releases](https://github.com/8Dionysus/Polka/releases). For a fresh Fedora install: `sudo dnf install ./polka-2.10-1.fc45.x86_64.rpm`. For an existing per-user Polka installation, extract the desktop archive and run `./install.sh` (no sudo). The installer keeps existing Polka pairing and shares, starts the user service, and adds Polka to the application menu. On Android, open Polka, choose **Папка телефона → ноутбук**, select a folder, and optionally enable write access or background sharing. The Fedora application lists phone shares and saves selected files to Downloads/Polka. Explicitly paired folders can synchronize in both directions, preserving conflicting and previous versions rather than overwriting them silently. Deletions are not propagated. See [the sync guide](fedora/SYNC.md) for permission, conflict, and service details.
 
 For missing desktop dependencies: `sudo dnf install python3-gobject gtk4`. See [release workflow](RELEASES.md).
 
@@ -112,6 +112,6 @@ Polka never creates or edits this config. No audit runs until requested. The rep
 never raw paths, hashes or artifact content; the application does not upload
 or save it. Counts are local corpus information, not a public report.
 
-[Download Polka 2.9 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.9): Fedora evidence audit; Android product code unchanged, version metadata incremented to keep unified releases. The physical-device validation of new 2.8 synchronization scenarios remains open.
+[Download Polka 2.10 (preview)](https://github.com/8Dionysus/Polka/releases/tag/v2.10): live search includes visible mounted disks and Btrfs subvolumes, without changing shares. Android product code unchanged. Search remains bounded and the index may lag; phone validation remains open.
 
-Current source: **2.9 preview**. The project is under active development.
+Current source: **2.10 preview**. The project is under active development.
