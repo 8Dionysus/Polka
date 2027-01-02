@@ -4,6 +4,8 @@
 
 A native file browser for accessing and organizing files on a Linux computer over Wi-Fi or a personal Tailscale network. No cloud file storage or Polka account. The phone and computer pair directly using a short-lived QR invitation.
 
+[Хранилища, полный поиск и восстановление · руководство для рабочей ветки](STORAGE.md)
+
 ## Features
 
 - Browse, search, open, move, copy, and transfer files; deletion moves files to the Linux trash.

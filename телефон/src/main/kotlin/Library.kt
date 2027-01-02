@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -66,6 +67,10 @@ internal class Library(private val c: Context, private val owner: String = Link.
         write("marks",fresh + rows("marks").filterNot { it.getString("tag")==tag && it.getString("path") in selected })
     }
     private fun moved(before: String, after: String) {
+        write("queries", rows("queries").onEach {
+            val p = it.getString("root")
+            if (p == before || p.startsWith("$before/")) it.put("root",after+p.removePrefix(before))
+        })
         write("marks", rows("marks").onEach {
             val p = it.getString("path")
             if (p == before || p.startsWith("$before/")) it.put("path",after+p.removePrefix(before))
@@ -105,7 +110,7 @@ internal class Library(private val c: Context, private val owner: String = Link.
         val actual = when (op) {
             "trash" -> "$parent/" + Link.haul("restore",src,path) { _,_ -> }
             "rename" -> "$parent/" + Link.op("rename",path,name,token)
-            "move" -> "$parent/" + Link.haul("move",path,parent,token) { _,_ -> }
+            "move" -> "$parent/" + Link.haul("return",path,src,token) { _,_ -> }
             "copy" -> {
                 val slot = Link.haul("trash",path,"",token) { _,_ -> }
                 record("trash",path,slot)
@@ -122,6 +127,34 @@ internal class Library(private val c: Context, private val owner: String = Link.
     }
 
     private fun local(row: JSONObject) = File(directory, row.getString("file"))
+    suspend fun verifyCopy(row: JSONObject) = withContext(Dispatchers.IO) {
+        val file = local(row)
+        check(file.isFile) { "Нет локальной копии" }
+        val h = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(256*1024)
+            while (true) {
+                ensureActive()
+                val n = input.read(buf)
+                if (n<0) break
+                h.update(buf,0,n)
+            }
+        }
+        check(h.digest().hexDigest()==row.getString("sha256")) { "Локальная копия повреждена" }
+        file
+    }
+
+    suspend fun restoreCopy(row: JSONObject): String {
+        val f = verifyCopy(row)
+        check(owner.isNotEmpty() && owner == Link.laptopId)
+        val path = row.getString("path")
+        val parent = path.substringBeforeLast('/')
+        val saved = Link.put(parent,path.substringAfterLast('/'),row.getLong("mtime"),
+            f.length(),row.getString("sha256"),f.asRequestBody())
+        record("copy",path,"$parent/$saved")
+        return "На ноутбуке · $saved"
+    }
+
     fun open(row: JSONObject) {
         val f = local(row)
         check(f.isFile)

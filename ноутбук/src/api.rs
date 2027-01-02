@@ -388,6 +388,7 @@ async fn haul(State(app): S, Query(o): Query<Op>) -> Response {
     let (out, rx) = mpsc::channel::<std::io::Result<Bytes>>(4);
     let g = go.clone();
     let mut job = tokio::task::spawn_blocking(move || { o.check(&s)?; match o.op.as_str() {
+        "return" if o.expected.is_some() => s.return_move(&o.p, &o.to, &g),
         "move" => s.relocate(&o.p, &o.to, &g),
         "copy" => s.duplicate(&o.p, &o.to, &g),
         "trash" => s.trash(&o.p, &g),

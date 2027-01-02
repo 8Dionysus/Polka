@@ -254,6 +254,14 @@ impl Shelf {
         if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) { return Ok(name.into()) }
         haul::shift(&from, name, &to, name, false, go)
     }
+    /// Restore both the old parent and the old basename, even if the forward move
+    /// needed a numbered name. Refuse any new occupant at the original path.
+    pub fn return_move(&self, addr: &str, dest: &str, go: &Progress) -> Res<String> {
+        let (src_root, dst_root) = (self.at(addr)?, self.at(dest)?);
+        let (from, old) = src_root.split()?;
+        let (to, name) = dst_root.split()?;
+        haul::shift(&from, old, &to, good_name(name)?, true, go)
+    }
     pub fn duplicate(&self, addr: &str, dest: &str, go: &Progress) -> Res<String> {
         let spot = self.at(addr)?;
         let (from, name) = spot.split()?;
@@ -476,6 +484,25 @@ mod tests {
         assert_eq!(fs::read_link(b.path().join("d (2)/l")).unwrap(), Path::new("e/f.bin"));
         assert!(matches!(s.duplicate("b/d", "b/d/e", &go), Err(Fail::IntoItself)));
         assert_eq!(fs::read_dir(b.path()).unwrap().count(), 2, "временных остатков нет");
+    }
+
+    #[test]
+    fn undo_numbered_move_does_not_displace_new_occupant() {
+        let t = tempfile::tempdir().unwrap();
+        let s = shelf(t.path());
+        let go = Progress::default();
+        fs::create_dir(t.path().join("dest")).unwrap();
+        fs::write(t.path().join("a"), "old").unwrap();
+        fs::write(t.path().join("dest/a"), "occupied").unwrap();
+        let name = s.relocate("r/a","r/dest",&go).unwrap();
+        let address = format!("r/dest/{name}");
+        fs::write(t.path().join("a"), "new").unwrap();
+        assert!(s.return_move(&address,"r/a",&go).is_err());
+        assert_eq!(fs::read_to_string(t.path().join("a")).unwrap(),"new");
+        fs::remove_file(t.path().join("a")).unwrap();
+        s.return_move(&address,"r/a",&go).unwrap();
+        assert_eq!(fs::read_to_string(t.path().join("a")).unwrap(),"old");
+        assert_eq!(fs::read_to_string(t.path().join("dest/a")).unwrap(),"occupied");
     }
 
     #[test]

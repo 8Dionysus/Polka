@@ -7,7 +7,7 @@ use std::{ffi::OsStr, fs, os::unix::fs::{MetadataExt, PermissionsExt, symlink}, 
 pub struct Progress { pub done: AtomicU64, pub total: AtomicU64 }
 
 /// Что именно скопировано: по этому списку исходник сверяется перед удалением.
-struct Copied { path: PathBuf, dir: bool, len: u64, mtime: (i64, i64) }
+struct Copied { path: PathBuf, dir: bool, version: String }
 
 pub fn weigh(p: &Path) -> std::io::Result<u64> {
     let m = fs::symlink_metadata(p)?;
@@ -15,7 +15,6 @@ pub fn weigh(p: &Path) -> std::io::Result<u64> {
     fs::read_dir(p)?.try_fold(0, |s, e| Ok(s + weigh(&e?.path())?))
 }
 
-fn stamp(m: &fs::Metadata) -> (i64, i64) { (m.mtime(), m.mtime_nsec()) }
 
 fn copy_tree(from: &Path, to: &Path, go: &Progress, log: &mut Vec<Copied>) -> Res<()> {
     let m = fs::symlink_metadata(from)?;
@@ -48,7 +47,7 @@ fn copy_tree(from: &Path, to: &Path, go: &Progress, log: &mut Vec<Copied>) -> Re
         dst.set_permissions(fs::Permissions::from_mode(m.mode() & 0o7777))?;
         dst.set_modified(m.modified()?)?;
     } else { return Err(Fail::Io("внутри есть особый файл, его не скопировать".into())) }
-    log.push(Copied { path: from.into(), dir: m.is_dir(), len: m.len(), mtime: stamp(&m) });
+    log.push(Copied { path: from.into(), dir: m.is_dir(), version: crate::catalog::version(&m) });
     Ok(())
 }
 
@@ -57,7 +56,7 @@ pub fn wipe(p: &Path) {
 }
 
 /// Копия под скрытым именем, запись на диск и только потом настоящее имя.
-fn copy_in(from: &Path, to: &OwnedFd, name: &str, go: &Progress) -> Res<(String, Vec<Copied>)> {
+fn copy_in(from: &Path, to: &OwnedFd, name: &str, exact: bool, go: &Progress) -> Res<(String, Vec<Copied>)> {
     let total = weigh(from)?;
     go.total.store(total, Relaxed);
     let v = rfs::fstatvfs(to)?;
@@ -65,7 +64,13 @@ fn copy_in(from: &Path, to: &OwnedFd, name: &str, go: &Progress) -> Res<(String,
     let tmp = format!(".polka-{:016x}", crate::api::rand());
     let there = crate::shelf::fd_path(to).join(&tmp);
     let mut log = Vec::new();
-    let r = copy_tree(from, &there, go, &mut log).and_then(|()| { rfs::syncfs(to)?; place(to, &tmp, to, name) });
+    let r = copy_tree(from, &there, go, &mut log).and_then(|()| {
+        rfs::syncfs(to)?;
+        if exact {
+            rfs::renameat_with(to, &tmp, to, name, RenameFlags::NOREPLACE)?;
+            Ok(name.to_owned())
+        } else { place(to, &tmp, to, name) }
+    });
     if r.is_err() { wipe(&there) }
     r.map(|n| (n, log))
 }
@@ -73,7 +78,7 @@ fn copy_in(from: &Path, to: &OwnedFd, name: &str, go: &Progress) -> Res<(String,
 pub fn copy(dir: &OwnedFd, old: &str, to: &OwnedFd, go: &Progress) -> Res<String> {
     let from = crate::shelf::fd_path(dir).join(old);
     inside(&from, to)?;
-    copy_in(&from, to, old, go).map(|x| x.0)
+    copy_in(&from, to, old, false, go).map(|x| x.0)
 }
 
 /// Папку нельзя копировать в неё саму: копия росла бы бесконечно.
@@ -89,8 +94,9 @@ pub fn shift(dir: &OwnedFd, old: &str, to: &OwnedFd, name: &str, exact: bool, go
     let from = crate::shelf::fd_path(dir).join(old);
     // Своё право удалить исходник проверяем до копирования, а не после него.
     rfs::accessat(dir, OsStr::new("."), rfs::Access::WRITE_OK, AtFlags::EACCESS)?;
-    let (new, log) = copy_in(&from, to, name, go)?;
-    let same = log.iter().filter(|c| !c.dir).all(|c| fs::symlink_metadata(&c.path).is_ok_and(|m| m.len() == c.len && stamp(&m) == c.mtime));
+    let (new, log) = copy_in(&from, to, name, exact, go)?;
+    rfs::fsync(to)?;
+    let same = log.iter().filter(|c| !c.dir).all(|c| fs::symlink_metadata(&c.path).is_ok_and(|m| crate::catalog::version(&m) == c.version));
     if !same { return Err(Fail::Io("пока шло копирование, исходник изменился: он остался на месте, копия рядом с новым местом готова".into())) }
     // Удаляем ровно то, что скопировали. Появилось что-то новое — папка не опустеет и останется.
     for c in &log { if c.dir { fs::remove_dir(&c.path)? } else { fs::remove_file(&c.path)? } }

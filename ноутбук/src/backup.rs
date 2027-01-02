@@ -1,9 +1,10 @@
 //! User-initiated local copies. No backup operation is exposed on the phone API.
 use anyhow::{Context, Result, ensure, bail};
-use rustix::fs::{renameat_with, RenameFlags, CWD};
+use rustix::fs::{renameat_with, RenameFlags, CWD, openat2, Mode, OFlags, ResolveFlags};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self,File,OpenOptions}, io::{Read,Write}, os::unix::fs::{MetadataExt,OpenOptionsExt},
+    collections::HashSet,
     path::{Path,PathBuf}, time::{SystemTime,UNIX_EPOCH},
 };
 use crate::catalog::{version,hex};
@@ -12,10 +13,20 @@ use crate::catalog::{version,hex};
 struct Record { path:String, sha256:Option<String> }
 
 fn collect(from:&Path, to:Option<&Path>) -> Result<Vec<Record>> {
+    let root=openat2(CWD,from,OFlags::PATH|OFlags::DIRECTORY|OFlags::CLOEXEC,
+        Mode::empty(),ResolveFlags::NO_SYMLINKS)?;
+    let mut seen=HashSet::new();
+    let mut buf=vec![0;256*1024];
     let mut rows=vec![];
     let mut todo=vec![PathBuf::new()];
     while let Some(dir)=todo.pop() {
-        for child in fs::read_dir(from.join(&dir))? {
+        let at=if dir.as_os_str().is_empty() {Path::new(".")} else {dir.as_path()};
+        let folder=openat2(&root,at,OFlags::RDONLY|OFlags::DIRECTORY|OFlags::CLOEXEC,
+            Mode::empty(),ResolveFlags::BENEATH|ResolveFlags::NO_SYMLINKS)?;
+        let pinned=crate::shelf::fd_path(&folder);
+        let here=fs::metadata(&pinned)?;
+        ensure!(seen.insert((here.dev(),here.ino())),"Повторная точка монтирования: {}",at.display());
+        for child in fs::read_dir(&pinned)? {
             let item=child?;
             let rel=dir.join(item.file_name());
             let path=rel.to_str().context("Нужны имена UTF-8")?.to_owned();
@@ -34,7 +45,6 @@ fn collect(from:&Path, to:Option<&Path>) -> Result<Vec<Record>> {
             let mut output=to.map(|out| OpenOptions::new().create_new(true).write(true).mode(0o600)
                 .open(out.join(&rel))).transpose()?;
             let mut h=aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-            let mut buf=vec![0;256*1024];
             loop {
                 let n=input.read(&mut buf)?;
                 if n==0 { break }
@@ -85,6 +95,7 @@ pub fn run(op:&str,source:&Path,dest:Option<&Path>) -> Result<String> {
     }
     let stage=tempfile::Builder::new().prefix(".polka-").tempdir_in(&dest)?;
     let root=stage.path();
+    fs::set_permissions(root, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     match op {
         "backup" => {
             let files=root.join("files");

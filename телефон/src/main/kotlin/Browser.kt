@@ -247,11 +247,6 @@ class Browser(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun undo(row: org.json.JSONObject) = attempt {
-        library.undo(row)
-        tell("Операция отменена")
-    }
-
     /** Explicit opt-in per query; never slows or replaces the name search. */
     fun searchSemantic() {
         val q = query?.takeIf { it.isNotBlank() } ?: return
@@ -272,10 +267,16 @@ class Browser(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun undo(row: org.json.JSONObject) = viewModelScope.launch {
+        try { library.undo(row); tell("Операция отменена") }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { tell(e.message ?: "Не удалось вернуть файл") }
+    }
+
     fun toggle(addr: String, e: Entry) { if (chosen.remove(addr) == null) chosen[addr] = e }
     fun mkdir(name: String) { val s = here ?: return; attempt { Link.op("mkdir", s.addr, name.trim()) } }
     fun rename(addr: String, e: Entry, name: String) = attempt {
-        Link.op("rename", addr, name.trim()); chosen.clear()
+        Link.op("rename", addr, name.trim(), e.version.takeIf { it.isNotBlank() }); chosen.clear()
         val up = addr.substringBeforeLast('/')
         val row = library.record("rename",addr,"$up/${name.trim()}")
         tell("Переименовано", "Вернуть") { undo(row) }

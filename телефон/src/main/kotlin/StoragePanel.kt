@@ -13,8 +13,22 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
+private val labels = mapOf(
+    "identity" to "ID", "version" to "Версия", "size" to "Размер", "mtime" to "Изменён",
+    "mode" to "Права", "links" to "Ссылок", "allocated" to "Занято на диске",
+    "atime" to "Последнее чтение (atime)", "encoding" to "Кодировка",
+    "pixels" to "Разрешение", "media" to "Дорожки", "xattrs" to "Атрибуты",
+    "mime" to "MIME по имени", "sha256" to "SHA-256"
+)
 private fun report(row: JSONObject) = row.keys().asSequence().joinToString("\n") { key ->
-    "$key   ${row.get(key)}"
+    val value = when(key) {
+        "mtime" -> moment(row.getLong(key))
+        "atime" -> moment(row.getLong(key)*1000)
+        "size","allocated" -> size(row.getLong(key))
+        "media" -> row.optJSONObject(key)?.toString(2) ?: "нет данных"
+        else -> row.get(key).toString()
+    }
+    "${labels[key] ?: key}   $value"
 }
 
 @Composable
@@ -141,13 +155,22 @@ fun StoragePanel(b: Browser, initial: String) {
                                 rows.forEach { row ->
                                     Text(row.getString("path"))
                                     Text(moment(row.getLong("time"))+" · "+size(row.getLong("size")))
-                                    Row {
+                                    Row(Modifier.horizontalScroll(rememberScrollState())) {
                                         TextButton(onClick={ execute { lib.open(row); "" } }) { Text("Открыть") }
+                                        TextButton(onClick={ execute { lib.verifyCopy(row); "Копия цела" } }) { Text("Проверить") }
                                         TextButton(onClick={ execute {
+                                            lib.verifyCopy(row)
                                             if (details(row.getString("path"),true).getString("sha256")==row.getString("sha256"))
                                                 "Совпадает с оригиналом" else "Версии различаются"
                                         } }) { Text("Сверить") }
-                                        TextButton(onClick={ lib.remove("offline",row); revision++ }) { Text("Убрать") }
+                                        TextButton(onClick={ execute { lib.restoreCopy(row) } }) { Text("Вернуть на ноутбук отдельной копией") }
+                                        var confirm by remember(row) { mutableStateOf(false) }
+                                        TextButton(onClick={ confirm=true },enabled=!busy) { Text("Убрать") }
+                                        if (confirm) AlertDialog(onDismissRequest={ confirm=false },
+                                            title={ Text("Удалить эту копию с телефона?") },
+                                            text={ Text(row.getString("path")+" · "+moment(row.getLong("time"))) },
+                                            confirmButton={ TextButton(onClick={ confirm=false; lib.remove("offline",row); revision++ }) { Text("Удалить") } },
+                                            dismissButton={ TextButton(onClick={ confirm=false }) { Text("Оставить") } })
                                     }
                                 }
                             }
@@ -188,7 +211,7 @@ fun StoragePanel(b: Browser, initial: String) {
                                                 examples.append("\n\n"+size(row.getLong("size"))+" × "+row.optInt("copies_total",paths.length()))
                                                 for (i in 0 until minOf(10,paths.length())) examples.append("\n"+paths.getString(i))
                                             }
-                                            else -> message = "Просмотрено · "+row.getLong("visited")
+                                            else -> message = if (row.has("checked")) "Проверено хешей · "+row.getLong("checked") else "Просмотрено · "+row.getLong("visited")
                                         }
                                     }
                                     summary+examples.toString()

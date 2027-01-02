@@ -1,7 +1,7 @@
 //! Explicit, live traversal. No root grants, persistent server index or follow-symlink walk.
 use crate::{proto::Kind, shelf::{Fail, Res, Shelf, fd_path, mtime_ms}};
 use aws_lc_rs::digest::{Context, SHA256};
-use rustix::fs::OFlags;
+use rustix::fs::{OFlags,Mode,ResolveFlags,openat2,CWD};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -27,15 +27,23 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn regular(s: &Shelf, path: &str, expected: &str) -> Res<File> {
+fn scoped(s: &Shelf, path: &str, flags: OFlags) -> Res<std::os::fd::OwnedFd> {
     let spot = s.at(path)?;
-    let fd = spot.open(OFlags::PATH | OFlags::NOFOLLOW)?;
+    let fence = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+    let root = openat2(CWD, &spot.root.path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                       Mode::empty(), fence)?;
+    let rel = if spot.rel.as_os_str().is_empty() {std::path::Path::new(".")} else {spot.rel.as_path()};
+    Ok(openat2(root, rel, flags | OFlags::CLOEXEC, Mode::empty(), fence | ResolveFlags::BENEATH)?)
+}
+
+fn regular(s: &Shelf, path: &str, expected: &str) -> Res<File> {
+    let fd = scoped(s,path,OFlags::PATH)?;
     let m = fs::metadata(fd_path(&fd))?;
     if !m.is_file() || version(&m) != expected { return Err(Fail::Denied) }
     Ok(File::open(fd_path(&fd))?)
 }
 
-fn digest(file: &mut File, expected: &str, stop: &impl Fn() -> bool) -> Res<String> {
+fn digest(file: &mut File, expected: &str, mut stop: impl FnMut() -> bool) -> Res<String> {
     file.rewind()?;
     let mut h = Context::new(&SHA256);
     let mut buf = vec![0; 256 * 1024];
@@ -70,7 +78,7 @@ fn media(f: &File) -> Option<Value> {
 }
 
 pub fn inspect(s: &Shelf, path: &str, hash: bool) -> Res<Value> {
-    let fd = s.at(path)?.open(OFlags::PATH | OFlags::NOFOLLOW)?;
+    let fd = scoped(s,path,OFlags::PATH)?;
     let m = fs::metadata(fd_path(&fd))?;
     if !m.is_file() && !m.is_dir() { return Err(Fail::Denied) }
     let v = version(&m);
@@ -83,7 +91,7 @@ pub fn inspect(s: &Shelf, path: &str, hash: bool) -> Res<Value> {
     if !m.is_file() { return Ok(info) }
     let mut f = regular(s, path, &v)?;
     if hash {
-        info["sha256"] = json!(digest(&mut f, &v, &|| false)?);
+        info["sha256"] = json!(digest(&mut f, &v, || false)?);
     } else {
         info["xattrs"] = json!(attributes(&f));
         if matches!(Kind::of(path),Kind::Video | Kind::Audio) {
@@ -158,7 +166,7 @@ pub fn scan(s: &Shelf, root: &str, query: &str, audit: bool, stop: impl Fn() -> 
     let mut examples = Vec::new();
     while let Some(parent) = todo.pop() {
         if stop() { return }
-        let Ok(fd) = s.at(&parent).and_then(|p| p.dir()) else { skipped += 1; continue };
+        let Ok(fd) = scoped(s,&parent,OFlags::RDONLY | OFlags::DIRECTORY) else { skipped += 1; continue };
         let Ok(dm) = fs::metadata(fd_path(&fd)) else { skipped += 1; continue };
         if !dirs.insert((dm.dev(),dm.ino())) { continue }
         let Ok(entries) = fs::read_dir(fd_path(&fd)) else { skipped += 1; continue };
@@ -179,7 +187,10 @@ pub fn scan(s: &Shelf, root: &str, query: &str, audit: bool, stop: impl Fn() -> 
             if m.is_dir() { todo.push(path.clone()) }
             count += 1;
             let kind = if m.is_dir() { Kind::Folder } else { Kind::of(&name) };
-            let lower = fold(path.split_once('/').map_or(&path[..], |(_,rel)|rel));
+            let rel = path.split_once('/').map_or(&path[..], |(_,rel)|rel);
+            let lower = if root.is_empty() && spot.root.path != std::path::Path::new("/") {
+                fold(&format!("{}/{rel}",spot.root.name))
+            } else {fold(rel)};
             if !terms.iter().all(|t| matches(t,&lower,kind,&m)) { continue }
             match contains(s,&path,&m,&text) {
                 Ok(true) => {}
@@ -198,12 +209,23 @@ pub fn scan(s: &Shelf, root: &str, query: &str, audit: bool, stop: impl Fn() -> 
         }
     }
     let (mut extra, mut unique, mut groups) = (0u64,0u64,0u64);
+    let mut checked = 0u64;
     for (size, files) in sizes {
         if files.len()==1 { unique+=1; if examples.len()<30 { examples.push(files[0].0.clone()); } continue }
         let mut by_hash = HashMap::<String,Vec<String>>::new();
         for (path,v) in files {
             if stop() { return }
-            match regular(s,&path,&v).and_then(|mut f| digest(&mut f,&v,&stop)) {
+            let mut cancelled = false;
+            let outcome = regular(s,&path,&v).and_then(|mut f| digest(&mut f,&v,|| {
+                if last.elapsed().as_secs() >= 1 {
+                    cancelled = !emit(json!({"visited":count,"skipped":skipped,"checked":checked}));
+                    last=Instant::now();
+                }
+                cancelled || stop()
+            }));
+            if cancelled || stop() { return }
+            checked+=1;
+            match outcome {
                 Ok(hash) => by_hash.entry(hash).or_default().push(path),
                 Err(_) => skipped+=1,
             }

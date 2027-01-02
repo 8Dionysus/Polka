@@ -30,8 +30,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import okhttp3.MediaType
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -48,7 +46,6 @@ object Transfers {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = java.util.concurrent.ConcurrentHashMap<Long, Job>()
     private val ids = AtomicLong()
-    private val lanes = Semaphore(3)
     private const val PIECE = 256 * 1024
 
     private fun change(id: Long, f: (Batch) -> Batch) = list.update { l -> l.map { if (it.id == id) f(it) else it } }
@@ -59,6 +56,19 @@ object Transfers {
         it.copy(limit = when (it.limit) { 0L -> 1_000_000L; 1_000_000L -> 5_000_000L; else -> 0L })
     }
     // Admit batches in order, with three concurrent files inside a batch.
+    private suspend fun <T> process(id: Long, items: List<T>, action: suspend (T) -> Unit) = coroutineScope {
+        val index = java.util.concurrent.atomic.AtomicInteger()
+        List(minOf(3,items.size)) {
+            async {
+                while (true) {
+                    val n = index.getAndIncrement()
+                    if (n>=items.size) break
+                    awaitTurn(id)
+                    action(items[n])
+                }
+            }
+        }.awaitAll()
+    }
     private suspend fun awaitTurn(id: Long) {
         while (true) {
             val ready = list.value.filter { !it.finished && !it.paused && it.way != Way.Within }
@@ -128,13 +138,20 @@ object Transfers {
         val title = what.singleOrNull()?.second?.name ?: plural(what.size, "файл", "файла", "файлов")
         begin(c, Way.Down, title) { id, moved ->
             val items = ArrayList<Item>()
+            val active = hashSetOf<String>()
             suspend fun gather(addr: String, e: Entry, folder: String) {
-                if (e.isFolder) Link.list(addr).entries.forEach { gather("$addr/${it.name}", it, "$folder/${e.name}") }
+                if (e.isFolder) {
+                    awaitTurn(id)
+                    if (e.identity.isNotEmpty() && !active.add(e.identity)) throw IOException("Циклическая ссылка · ${e.name}")
+                    if (folder.count { it=='/' }>256) throw IOException("Слишком глубокая вложенность")
+                    Link.list(addr).entries.forEach { gather("$addr/${it.name}", it, "$folder/${e.name}") }
+                    active.remove(e.identity)
+                }
                 else items += Item(addr, e.name, folder, e.size,e.version)
             }
             what.forEach { (a, e) -> gather(a, e, "") }
             change(id) { it.copy(total = items.sumOf { i -> i.size }, files = items.size) }
-            items.map { async { lanes.withPermit { fetch(c, it, moved,id) } } }.awaitAll()
+            process(id,items) { fetch(c,it,moved,id) }
         }
     }
 
@@ -179,7 +196,8 @@ object Transfers {
                     }
                 }
             }
-            r.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+            if (r.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)!=1)
+                throw IOException("Не удалось завершить загрузку")
         } catch (e: Throwable) { r.delete(uri, null, null); throw e }
     }
 
@@ -187,7 +205,7 @@ object Transfers {
         begin(c, Way.Up, if (uris.size == 1) describe(c, uris[0]).first else plural(uris.size, "файл", "файла", "файлов")) { id, moved ->
             val all = uris.map { it to describe(c, it) }
             change(id) { it.copy(total = all.sumOf { a -> a.second.second ?: 0 }, files = all.size) }
-            all.map { (uri, d) -> async { lanes.withPermit {
+            process(id,all) { (uri,d) ->
                 var sent = 0L
                 val hash = java.security.MessageDigest.getInstance("SHA-256")
                 runInterruptible {
@@ -204,7 +222,7 @@ object Transfers {
                 Link.put(dir, clean(d.first), d.third, d.second, hash.digest().hexDigest(), object : RequestBody() {
                     override fun contentType(): MediaType? = null
                     override fun contentLength() = d.second ?: -1
-                    override fun isOneShot() = false
+                    override fun isOneShot() = true
                     override fun writeTo(sink: BufferedSink) {
                         moved.addAndGet(-sent); sent = 0
                         val buf = ByteArray(PIECE)
@@ -213,7 +231,7 @@ object Transfers {
                         }
                     }
                 })
-            } } }.awaitAll()
+            }
         }
     }
 

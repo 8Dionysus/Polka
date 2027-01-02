@@ -93,6 +93,8 @@ with tempfile.TemporaryDirectory() as home:
         host.wait(timeout=10)
         find("Офлайн",tap=True)
         find("fixture/sample.txt")
+        find("Проверить",tap=True)
+        find("Копия цела")
         print("PASS: Android 35 pairing, shelf, selection, verified copy, offline listing")
     except Exception:
         print(adb("logcat","-b","crash","-d","-t","35").decode(errors="replace"))
