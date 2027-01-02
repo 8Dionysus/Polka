@@ -40,6 +40,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var viewing by mutableStateOf<Viewing?>(null)
     var reading by mutableStateOf<Item?>(null)
     private val prefs = app.getSharedPreferences("view", Context.MODE_PRIVATE)
+    var homeTime by mutableStateOf(0L); private set
     var host by mutableStateOf("Ноутбук"); private set
     val path = mutableStateListOf<Shelf>()
     val here get() = path.lastOrNull()
@@ -60,6 +61,33 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var query by mutableStateOf<String?>(null); private set
     var hits by mutableStateOf<List<Entry>?>(null); private set
     private var searchJob: Job? = null
+    private var pages: SearchPages? = null
+    private var readingPage: Job? = null
+    var pageCount by mutableStateOf(0); private set
+    var pageNumber by mutableStateOf(0); private set
+    private fun discardPages() {
+        val old = pages
+        val pending = searchJob
+        pending?.cancel()
+        readingPage?.cancel()
+        pages = null; pageNumber = 0; pageCount = 0
+        if (old != null) viewModelScope.launch(Dispatchers.IO) {
+            pending?.join()
+            old.clear()
+        }
+    }
+    fun turnPage(n: Int) {
+        val current=pages ?: return
+        if (n !in 0 until pageCount) return
+        readingPage?.cancel()
+        readingPage=viewModelScope.launch {
+            try {
+                val next=current.read(n)
+                hits=next; pageNumber=n
+            } catch (e: CancellationException) { throw e }
+              catch (e: Exception) { tell("Страница недоступна. Повторите поиск") }
+        }
+    }
     internal val library get() = Library(getApplication<Application>())
     var panel by mutableStateOf<String?>(null)
     var status by mutableStateOf("")
@@ -107,9 +135,9 @@ class Browser(app: Application) : AndroidViewModel(app) {
             ahead.clear(); home = emptyList(); chosen.clear(); carrying = emptyMap()
             closeSearch(); path.clear(); panel = null
         }
-        if (home.isEmpty()) Link.Memory.roots()?.let(::accept)
-        while (true) try { val r = Link.roots(); accept(r); withContext(Dispatchers.IO) { Link.Memory.roots(r) }; return }
-        catch (e: CancellationException) { throw e } catch (e: Exception) { delay(2000) }
+        if (home.isEmpty()) Link.Memory.roots()?.let { accept(it); homeTime=Link.Memory.time("//") }
+        while (true) try { val r = Link.roots(); accept(r); homeTime=0L; withContext(Dispatchers.IO) { Link.Memory.roots(r) }; delay(30000) }
+        catch (e: CancellationException) { throw e } catch (e: Exception) { homeTime=Link.Memory.time("//"); delay(5000) }
     }
     private fun accept(r: Roots) {
         host = r.host; hiddenThere = r.hidden
@@ -178,9 +206,9 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun toggleTiles(s: Shelf) { val v = !tiles(s); tiled[s.addr] = v; prefs.edit { putBoolean("g:${s.addr}", v) } }
 
     fun startSearch() { clearSemantic(); status = ""; query = ""; hits = null }
-    fun closeSearch() { resetPhone(); searchJob?.cancel(); clearSemantic(); query = null; hits = null; status = "" }
+    fun closeSearch() { resetPhone(); discardPages(); clearSemantic(); query = null; hits = null; status = "" }
     fun search(q: String) {
-        resetPhone(); query = q; searchJob?.cancel(); clearSemantic(); status = ""; hits = null
+        resetPhone(); query = q; discardPages(); clearSemantic(); status = ""; hits = null
         if (q.isBlank()) { hits = null; return }
         val root = here?.addr ?: ""
         searchJob = viewModelScope.launch {
@@ -205,25 +233,14 @@ class Browser(app: Application) : AndroidViewModel(app) {
                   catch (e: Exception) { phoneStatus="Телефон · ${e.message}" }
             }
         }
+        val active = SearchPages(getApplication<Application>())
+        pages = active
         searchJob = viewModelScope.launch {
-            val results = linkedMapOf<String, Entry>()
-            var last = 0L
             try {
-                scanFolder(root,q,false).collect { row ->
-                    if (row.has("name") && results.size < 5000) {
-                        val e = row.entry()
-                        results["${e.parent}/${e.name}"] = e
-                    }
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (now-last > 250 || row.optBoolean("end")) {
-                        last = now
-                        hits = results.values.toList()
-                    }
-                    if (row.has("visited")) {
-                        val lead = if (row.optBoolean("end")) "Совпадений: ${row.getLong("hits")}" else "Идёт обход"
-                        status = "$lead · просмотрено ${row.getLong("visited")} · пропущено ${row.getLong("skipped")}" +
-                            if (results.size == 5000) " · показаны первые 5000" else ""
-                    }
+                active.query(root,q).collect { update ->
+                    pageCount=update.pages
+                    if (update.first!=null && pageNumber==0) hits=update.first
+                    if (update.progress!=null) status=update.progress
                 }
             } catch (e: CancellationException) { throw e }
               catch (e: Exception) { status = "Обход не завершён · ${e.message}" }

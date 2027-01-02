@@ -26,28 +26,48 @@ fn bookmarks() -> Vec<(PathBuf, String)> {
     }).collect()
 }
 
-/// Настоящие диски и их точки монтирования; виртуальные и системные служебные ФС исключены.
-fn disk_mounts() -> Vec<(String, PathBuf)> {
-    let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let mut found: Vec<(String, PathBuf)> = text.lines().filter_map(|l| {
-        let (left, right) = l.split_once(" - ")?;
-        let path = PathBuf::from(left.split(' ').nth(4)?.replace("\\040", " "));
-        let mut r = right.split(' ');
-        let (fs_, src) = (r.next()?, r.next()?);
-        let real = (src.starts_with("/dev/") || matches!(fs_, "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs" | "davfs" | "9p")) && !matches!(fs_, "squashfs" | "iso9660") && !path.starts_with("/boot") && !path.starts_with("/var");
-        real.then(|| (src.to_owned(), path))
-    }).collect();
-    found.sort_by_key(|x| x.1.as_os_str().len());
-    found
+fn unescape(raw: &str) -> String {
+    raw.replace("\\040", " ").replace("\\011","\t").replace("\\012","\n").replace("\\134","\\")
 }
 
-/// В обзоре один диск, в поиске — каждая видимая точка монтирования под выбранным корнем.
-/// Btrfs-подтома могут иметь отдельный st_dev, даже на том же устройстве.
-fn disks() -> Vec<PathBuf> {
-    let mut found = disk_mounts();
-    let mut seen = std::collections::HashSet::new();
-    found.retain(|x| seen.insert(x.1.clone()));
-    found.into_iter().map(|x| x.1).collect()
+// Keep mount points, including separate subvolumes of the same backing device.
+// Never expose a network server name or its mount options to the paired client.
+fn mounts(text: &str) -> Vec<(String, PathBuf)> {
+    let mut found: HashMap<PathBuf,String> = HashMap::new();
+    for line in text.lines() {
+        let Some((left,right)) = line.split_once(" - ") else {continue};
+        let mut fields = left.split_ascii_whitespace();
+        let Some(raw) = fields.nth(4) else {continue};
+        let path = PathBuf::from(unescape(raw));
+        let mut kind = right.split_ascii_whitespace();
+        let (Some(fs),Some(src)) = (kind.next(),kind.next()) else {continue};
+        if !(src.starts_with("/dev/") || matches!(fs,"nfs"|"nfs4"|"cifs"|"smb3"|"fuse.sshfs"|"davfs"|"9p"|"btrfs")) ||
+            fs=="squashfs" || path.starts_with("/boot") || path.starts_with("/var/lib/containers") {continue}
+        found.insert(path,fs.to_owned());
+    }
+    let mut pairs: Vec<_> = found.into_iter().map(|(path,fs)|(fs,path)).collect();
+    pairs.sort_by(|a,b|a.1.cmp(&b.1));
+    pairs
+}
+
+fn disk_mounts() -> Vec<(String, PathBuf)> {
+    mounts(&fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
+}
+
+fn volume(shelf: &Shelf, addr: &str, path: &Path, fs: &str) -> Option<Place> {
+    let spot = shelf.at(addr).ok()?;
+    let name = path.file_name().map_or_else(||"Система".into(),|s|s.to_string_lossy().into_owned());
+    let mut item = place(addr,name,path,Role::Disk);
+    item.status = format!("{fs} · нет доступа");
+    if let Ok(fd) = spot.dir() {
+        let writable = rustix::fs::access(crate::shelf::fd_path(&fd),rustix::fs::Access::WRITE_OK).is_ok();
+        item.status = format!("{fs} · {}",if writable {"чтение и запись"} else {"только чтение"});
+        if let Ok(v) = rustix::fs::fstatvfs(&fd) {
+            item.free=v.f_bavail.saturating_mul(v.f_frsize);
+            item.total=v.f_blocks.saturating_mul(v.f_frsize);
+        }
+    }
+    Some(item)
 }
 
 pub fn search_mounts(base: &Path) -> Vec<PathBuf> {
@@ -63,20 +83,14 @@ pub fn search_mounts(base: &Path) -> Vec<PathBuf> {
 pub fn list(shelf: &Shelf) -> Vec<Place> {
     let Some(all) = shelf.roots.iter().find(|r| r.path == Path::new("/")) else {
         let mut entries = Vec::new();
-        let mounts = disks();
+        let mounts = disk_mounts();
         for r in &shelf.roots {
             entries.push(place(&r.id, r.name.clone(), &r.path, Role::Bookmark));
-            for p in &mounts {
+            for (fs,p) in &mounts {
                 let Ok(rel) = p.strip_prefix(&r.path) else { continue };
                 let Some(rel) = rel.to_str() else { continue };
                 let addr = if rel.is_empty() {r.id.clone()} else {format!("{}/{rel}",r.id)};
-                if shelf.at(&addr).is_err() { continue }
-                let mut d = place(&addr, p.file_name().unwrap_or_default().to_string_lossy().into_owned(), p, Role::Disk);
-                if let Ok(v) = rustix::fs::statvfs(p) {
-                    d.free = v.f_bavail * v.f_frsize;
-                    d.total = v.f_blocks * v.f_frsize;
-                }
-                entries.push(d);
+                if let Some(d) = volume(shelf,&addr,p,fs) { entries.push(d); }
             }
         }
         return entries;
@@ -91,12 +105,7 @@ pub fn list(shelf: &Shelf) -> Vec<Place> {
             None => rest.push(place(&at(path), name.clone(), path, Role::Bookmark)),
         }
     }
-    let disks = disks().into_iter().map(|p| {
-        let name = if p == Path::new("/") { "Система".into() } else { p.file_name().unwrap_or_default().to_string_lossy().into_owned() };
-        let mut d = place(&at(&p), name, &p, Role::Disk);
-        if let Ok(v) = rustix::fs::statvfs(&p) { d.free = v.f_bavail * v.f_frsize; d.total = v.f_blocks * v.f_frsize }
-        d
-    });
+    let disks = disk_mounts().into_iter().filter_map(|(fs,p)|volume(shelf,&at(&p),&p,&fs));
     main.into_iter().chain(rest).chain(disks).collect()
 }
 
@@ -108,4 +117,18 @@ fn place(addr: &str, name: String, path: &Path, role: Role) -> Place {
 pub fn shows_hidden() -> bool {
     std::process::Command::new("gsettings").args(["get", "org.gnome.nautilus.preferences", "show-hidden-files"]).output()
         .is_ok_and(|o| o.stdout.starts_with(b"true"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keeps_subvolumes_and_network_mounts() {
+        let items=mounts(r"11 1 0:33 / / rw - btrfs /dev/nvme0n1 rw
+12 1 0:34 /home /home rw - btrfs /dev/nvme0n1 rw
+13 1 0:35 / /mnt/Our\040Files rw - cifs //server/share rw
+14 1 0:36 / /proc rw - proc proc rw");
+        assert_eq!(items.len(),3);
+        assert_eq!(items[2],("cifs".into(),PathBuf::from("/mnt/Our Files")));
+    }
 }

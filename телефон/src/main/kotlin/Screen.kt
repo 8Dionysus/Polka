@@ -201,7 +201,7 @@ private fun Home(b: Browser, hostMetrics:State<JSONObject?>, liveMetrics:Boolean
         item("head", whole) { Row(Modifier.padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(b.host, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
-                Text(if (!online) "Не отвечает" else if (vpn) "Через Tailscale" else "На связи", Modifier.padding(top = 3.dp), color = if (online) t.soft else t.bad, fontSize = 14.sp)
+                Text(if (b.homeTime>0) "Кэш · "+moment(b.homeTime) else if (!online) "Не отвечает" else if (vpn) "Через Tailscale" else "На связи", Modifier.padding(top = 3.dp), color = if (online) t.soft else t.bad, fontSize = 14.sp)
             }
             HostVitals(hostMetrics,liveMetrics,Modifier.weight(1.1f),metrics)
         } }
@@ -236,7 +236,8 @@ private fun Home(b: Browser, hostMetrics:State<JSONObject?>, liveMetrics:Boolean
             Row(Modifier.animateItem().fillMaxWidth().clip(RoundedCornerShape(14.dp)).opens(p).padding(vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.disk, null, Modifier.size(24.dp), tint = t.soft)
                 Column(Modifier.padding(start = 16.dp).weight(1f)) {
-                    Row { Text(p.name, Modifier.weight(1f), fontSize = 16.sp); Text("свободно ${size(p.free)} из ${size(p.total)}", color = t.soft, fontSize = 13.sp) }
+                    Row { Text(p.name, Modifier.weight(1f), fontSize = 16.sp); Text(if (p.total==0L) "нет данных" else "свободно ${size(p.free)} из ${size(p.total)}", color = t.soft, fontSize = 13.sp) }
+                    if (p.status.isNotBlank()) Text(p.status,color=t.soft,fontSize=13.sp)
                     val used = if (p.total > 0) 1f - p.free.toFloat() / p.total else 0f
                     Box(Modifier.padding(top = 8.dp).fillMaxWidth().height(4.dp).clip(CircleShape).background(t.raised).drawBehind { drawRect(if (used > .92f) t.bad else t.accent, size = Size(size.width * used, size.height)) })
                 }
@@ -260,6 +261,14 @@ private fun Folder(b: Browser, s: Shelf, open: (Item, List<Item>, Float) -> Unit
         Trail(b, s)
         if (found != null && b.status.isNotBlank())
             Text(b.status,Modifier.clickable { b.panel="find" }.padding(horizontal=Edge,vertical=6.dp),color=t.accent,fontSize=14.sp)
+        if (found != null && b.pageCount>1) {
+            LaunchedEffect(b.pageNumber) { state.scrollToItem(0) }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceEvenly,verticalAlignment=Alignment.CenterVertically) {
+                TextButton(onClick={ b.turnPage(b.pageNumber-1) },enabled=b.pageNumber>0) { Text("Назад") }
+                Text("${b.pageNumber+1} / ${b.pageCount}")
+                TextButton(onClick={ b.turnPage(b.pageNumber+1) },enabled=b.pageNumber+1<b.pageCount) { Text("Дальше") }
+            }
+        }
         if (found == null && s.cachedAt>0)
             Text("Сохранённый список · "+moment(s.cachedAt),Modifier.padding(horizontal=Edge),color=t.soft,fontSize=14.sp)
         LazyVerticalGrid(if (tiles) GridCells.Fixed(3) else GridCells.Fixed(1), Modifier.fillMaxSize(), state,
@@ -270,7 +279,7 @@ private fun Folder(b: Browser, s: Shelf, open: (Item, List<Item>, Float) -> Unit
                 item("phone-status",{GridItemSpan(maxLineSpan)}) {
                     Text(b.phoneStatus,Modifier.padding(horizontal=Edge,vertical=8.dp),color=t.accent)
                 }
-                items(b.phoneHits, contentType={ "phone" }) { hit ->
+                if (b.pageNumber==0) items(b.phoneHits, contentType={ "phone" }) { hit ->
                     val context=LocalContext.current
                     Column(Modifier.fillMaxWidth().clickable {
                         runCatching { hit.open(context) }.onFailure { b.tell("Файл телефона недоступен") }

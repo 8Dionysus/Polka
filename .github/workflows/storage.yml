@@ -30,3 +30,33 @@ jobs:
         with:
           gradle-version: '9.9.4'
       - run: gradle -p телефон assembleDebug
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.4'
+      - run: |
+          cargo build --locked --manifest-path ноутбук/Cargo.toml &
+          host=$!
+          gradle -p телефон -Pabi=x86_64 assembleDebug
+          wait "$host"
+      - name: Grant the disposable runner access to KVM
+        run: sudo chown "$(id -un)" /dev/kvm
+      - name: Verify Android storage UI against a live paired host
+        run: |
+          sdkmanager 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd -n polka -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
+          "$ANDROID_HOME/emulator/emulator" -avd polka -port 5554 -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          trap 'adb -s emulator-5554 emu kill || true' EXIT
+          timeout 240 bash -c 'until adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 2; done' || { tail -40 "$RUNNER_TEMP/emulator.log"; exit 1; }
+          adb shell input keyevent 82
+          python3 tests/storage_android.py ноутбук/target/debug/polka "$(find телефон/build/outputs/apk/debug -name '*.apk' -print -quit)"

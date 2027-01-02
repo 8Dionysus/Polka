@@ -50,6 +50,7 @@ pub struct Place {
     #[prost(uint64, tag = "4")] pub free: u64,
     #[prost(uint64, tag = "5")] pub total: u64,
     #[prost(string, tag = "6")] pub path: String,
+    #[prost(string, tag = "7")] pub status: String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]

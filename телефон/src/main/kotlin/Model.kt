@@ -47,7 +47,8 @@ data class SemanticListing(
     @ProtoNumber(5) val tailscale: String = "")
 @Immutable @Serializable
 data class Place(@ProtoNumber(1) val name: String = "", @ProtoNumber(2) val addr: String = "", @ProtoNumber(3) val role: Int = 0,
-    @ProtoNumber(4) val free: Long = 0, @ProtoNumber(5) val total: Long = 0, @ProtoNumber(6) val path: String = "")
+    @ProtoNumber(4) val free: Long = 0, @ProtoNumber(5) val total: Long = 0, @ProtoNumber(6) val path: String = "",
+    @ProtoNumber(7) val status: String = "")
 object Role { const val BOOKMARK = 0; const val HOME = 1; const val DISK = 7 }
 
 object Kind {
