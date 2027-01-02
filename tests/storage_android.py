@@ -18,12 +18,21 @@ def adb(*args):
 
 
 def find(label, tap=False, hold=False):
-    for attempt in range(6):
+    for attempt in range(12):
         raw = adb("exec-out", "uiautomator", "dump", "/dev/tty")
         if b"</hierarchy>" not in raw:
             time.sleep(1)
             continue
         nodes = ET.fromstring(raw.split(b"</hierarchy>")[0]+b"</hierarchy>")
+        if any("Launcher isn" in n.get("text","") or "System UI isn" in n.get("text","")
+               for n in nodes.iter("node")):
+            for button in nodes.iter("node"):
+                if button.get("text")=="Wait":
+                    l,t,r,b=map(int,re.findall(r"\d+",button.get("bounds")))
+                    adb("shell","input","tap",str((l+r)//2),str((t+b)//2))
+                    time.sleep(3)
+                    break
+            continue
         for el in nodes.iter("node"):
             if label not in (el.get("text"), el.get("content-desc")):
                 continue
@@ -60,7 +69,13 @@ with tempfile.TemporaryDirectory() as home:
     (fixture/"sample.txt").write_text("Hello Polka!")
     env = dict(os.environ,HOME=home,XDG_CONFIG_HOME=home+"/config",XDG_STATE_HOME=home+"/state",
                XDG_CACHE_HOME=home+"/cache",XDG_RUNTIME_DIR=home)
+    adb("shell","wm","size","720x1440")
+    adb("shell","wm","density","280")
+    for setting in ("window_animation_scale","transition_animation_scale","animator_duration_scale"):
+        adb("shell","settings","put","global",setting,"0")
+    adb("shell","wm","dismiss-keyguard")
     adb("install","-g",sys.argv[2])
+    adb("shell","cmd","package","compile","-m","speed","-f","work.maister.polka")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]
@@ -79,8 +94,17 @@ with tempfile.TemporaryDirectory() as home:
         state=root/"state/polka"
         token=tomllib.loads((state/"invite.toml").read_text())["token"]
         fingerprint=base64.urlsafe_b64encode(hashlib.sha256((state/"server.crt").read_bytes()).digest()).decode().rstrip("=")
-        link=f"polka://pair?h=10.0.2.2:{port}&f={fingerprint}&t={token}"
-        adb("shell","am","start","-a","android.intent.action.VIEW","-p","work.maister.polka","-d","'"+link+"'")
+        adb("reverse",f"tcp:{port}",f"tcp:{port}")
+        link=f"polka://pair?h=127.0.0.1:{port}&f={fingerprint}&t={token}"
+        for trial in range(2):
+            adb("shell","am","start","-W","-a","android.intent.action.VIEW","-n","work.maister.polka/.MainActivity","-d","'"+link+"'")
+            for _ in range(12):
+                if (state/"devices.toml").exists():
+                    break
+                time.sleep(1)
+            if (state/"devices.toml").exists() or not (state/"invite.toml").exists():
+                break
+        print("Paired", (state/"devices.toml").exists())
         time.sleep(3)
         find("Полки",tap=True)
         find("Закрыть",tap=True)
@@ -97,6 +121,7 @@ with tempfile.TemporaryDirectory() as home:
         find("Копия цела")
         print("PASS: Android 35 pairing, shelf, selection, verified copy, offline listing")
     except Exception:
+        print(adb("shell","dumpsys","activity","top").decode(errors="replace").split("ACTIVITY ")[-1].splitlines()[0])
         print(adb("logcat","-b","crash","-d","-t","35").decode(errors="replace"))
         raise
     finally:

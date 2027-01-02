@@ -127,14 +127,17 @@ pub(super) fn stop(){
   let t=tempfile::tempdir().unwrap();let model=t.path().join("fixture.gguf");fs::write(&model,b"abc").unwrap();
   let model_file=model_file(&model).unwrap();let (hash,model_stamp)=hash_model(&model_file).unwrap();
   assert_eq!(hash,"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  let runtime=t.path().join("sleep");
-  fs::copy("/usr/bin/sleep",&runtime).unwrap();
+  // Some runners use a multicall executable behind /usr/bin/sleep.
+  // Resolve only this fixture, preserving the applet name without copying an executable.
+  use std::os::unix::process::CommandExt;
+  let runtime=fs::canonicalize("/usr/bin/sleep").unwrap();
   let runtime_stamp=Stamp::of(&binary(&runtime).unwrap().metadata().unwrap());
   let setup=Lazy{runtime:runtime.clone(),model,runtime_stamp,model_stamp,model_id:hash};
   // Ordinary disposable process only, never the real model/runtime. Drop
   // must terminate/wait for our own handle and remove its private namespace.
   let work=tempfile::tempdir().unwrap();let path=work.path().to_owned();
-  let child=Command::new(&runtime).arg("60").spawn().unwrap();let pid=child.id();
+  let mut child=Command::new(&runtime).arg0("sleep").arg("60").spawn().unwrap();let pid=child.id();
+  assert!(child.try_wait().unwrap().is_none());
   let running=Running{child,work,socket:path.join("emb.sock"),setup,parent:t.path().into(),last_used:Instant::now()-IDLE};
   assert!(running.last_used.elapsed()>=IDLE);drop(running);
   assert!(!path.exists());assert!(!PathBuf::from(format!("/proc/{pid}")).exists());

@@ -73,4 +73,5 @@ jobs:
             sleep 2
           done
           adb -s emulator-5554 shell input keyevent 82
+          sleep 15
           python3 tests/storage_android.py ноутбук/target/debug/polka "$(find телефон/build/outputs/apk/debug -name '*.apk' -print -quit)"
