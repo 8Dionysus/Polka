@@ -60,10 +60,15 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var query by mutableStateOf<String?>(null); private set
     var hits by mutableStateOf<List<Entry>?>(null); private set
     private var searchJob: Job? = null
-    val library get() = Library(getApplication<Application>())
+    internal val library get() = Library(getApplication<Application>())
     var panel by mutableStateOf<String?>(null)
     var status by mutableStateOf("")
     private var owner = Link.laptopId
+    private var semanticJob: Job? = null
+    var semantic by mutableStateOf<SemanticListing?>(null); private set
+    var semanticLoading by mutableStateOf(false); private set
+    private fun clearSemantic() { semanticJob?.cancel(); semantic = null; semanticLoading = false }
+
     private val ahead = object : LinkedHashMap<String, Listing>(64, .75f, true) { override fun removeEldestEntry(e: Map.Entry<String, Listing>) = size > 200 }
 
     fun tell(text: String, action: String? = null, act: (() -> Unit)? = null) { note = Note(text, action, act) }
@@ -148,10 +153,10 @@ class Browser(app: Application) : AndroidViewModel(app) {
     }
     fun toggleTiles(s: Shelf) { val v = !tiles(s); tiled[s.addr] = v; prefs.edit { putBoolean("g:${s.addr}", v) } }
 
-    fun startSearch() { status = ""; query = ""; hits = null }
-    fun closeSearch() { searchJob?.cancel(); query = null; hits = null; status = "" }
+    fun startSearch() { clearSemantic(); status = ""; query = ""; hits = null }
+    fun closeSearch() { searchJob?.cancel(); clearSemantic(); query = null; hits = null; status = "" }
     fun search(q: String) {
-        query = q; searchJob?.cancel(); status = ""; hits = null
+        query = q; searchJob?.cancel(); clearSemantic(); status = ""; hits = null
         if (q.isBlank()) { hits = null; return }
         val root = here?.addr ?: ""
         searchJob = viewModelScope.launch {
@@ -193,6 +198,26 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun undo(row: org.json.JSONObject) = attempt {
         library.undo(row)
         tell("Операция отменена")
+    }
+
+    /** Explicit opt-in per query; never slows or replaces the name search. */
+    fun searchSemantic() {
+        val q = query?.takeIf { it.isNotBlank() } ?: return
+        if (semanticLoading) return
+        val root = here?.addr ?: ""
+        semanticJob?.cancel(); semantic = null; semanticLoading = true
+        semanticJob = viewModelScope.launch {
+            try {
+                val response = Link.semanticFind(root, q)
+                if (query == q && (here?.addr ?: "") == root) semantic = response
+            } catch (e: CancellationException) { throw e }
+            catch (e: IOException) {
+                if (query == q && (here?.addr ?: "") == root)
+                    semantic = SemanticListing(status = "unavailable", message = if (e is Refused && e.code == 404) "На ноутбуке нужна Полка 2.12." else "Смысловой поиск недоступен на ноутбуке.")
+            } finally {
+                if (query == q && (here?.addr ?: "") == root) semanticLoading = false
+            }
+        }
     }
 
     fun toggle(addr: String, e: Entry) { if (chosen.remove(addr) == null) chosen[addr] = e }

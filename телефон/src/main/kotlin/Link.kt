@@ -183,6 +183,7 @@ object Link {
     }
     suspend fun list(addr: String): Listing = get(url("list", "p" to addr))
     suspend fun find(addr: String, q: String): Listing = get(url("find", "p" to addr, "q" to q))
+    suspend fun semanticFind(addr: String, q: String): SemanticListing = get(url("semantic-find", "p" to addr, "q" to q))
     suspend fun op(op: String, addr: String, to: String = ""): String {
         val r = ask(quick, Request.Builder().url(url("op", "op" to op, "p" to addr, "to" to to)).post(ByteArray(0).toRequestBody()).build())
         return withContext(Dispatchers.IO) { r.use { it.body.string() } }

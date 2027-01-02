@@ -1,5 +1,5 @@
 Name:           polka
-Version:        2.10
+Version:        2.12
 Release:        1%{?dist}
 Summary:        Direct Linux and Android file sharing
 License:        LicenseRef-Unspecified
@@ -12,6 +12,7 @@ Requires:       python3
 Requires:       python3-gobject
 Requires:       gtk4
 Requires:       systemd
+Requires:       plocate
 
 %description
 Direct mutually authenticated sharing between Fedora and Android,

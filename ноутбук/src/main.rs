@@ -1,5 +1,5 @@
 //! Полка: папки ноутбука на телефоне.
-mod backup; mod catalog; mod provenance; mod reverse; mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
+mod backup; mod catalog; mod semantic; mod search_index; mod provenance; mod reverse; mod api; mod config; mod haul; mod places; mod proto; mod shelf; mod thumbs; mod tls;
 
 use anyhow::{Context, Result, bail};
 use config::{Config, Devices, Invite};
@@ -18,6 +18,11 @@ const HELP: &str = "polka — папки ноутбука на телефоне
   polka открыть ПАПКА [ИМЯ]   показать только эту папку
   polka закрыть ПАПКА         убрать папку с телефона (сами файлы остаются)
   polka папки                 что открыто
+  polka смысл ROOT INDEX BINARY SOCKET sha256:MODEL [BUILD_RECEIPT_JSON]
+  polka смысл lazy RUNTIME MODEL  запускать закреплённую модель только по запросу
+  polka смысл external        вернуть внешний приватный сокет
+  polka смысл выключить       отключить смысловой поиск (индекс остаётся)
+  polka индекс ПАПКА          создать/обновить частный индекс открытой папки
   polka телефон               познакомить новый телефон: QR-код на две минуты
   polka телефон --adb         то же, но приглашение уходит на подключённый по adb телефон
   polka телефоны              какие телефоны знакомы
@@ -50,6 +55,15 @@ fn main() -> Result<()> {
             c.save()?;
             reload()
         }
+        Some("смысл") => {
+            match(arg(1),args.len()){
+                (Some("выключить"),2)=>{semantic::disable()?;println!("Смысловой поиск выключен");},
+                (Some("lazy"),4)=>{semantic::configure_lazy(std::path::Path::new(arg(2).unwrap()),std::path::Path::new(arg(3).unwrap()))?;println!("Lazy runtime настроен; модель запускается только при запросе, выключается после 90 секунд простоя.");},
+                (Some("external"),2)=>{semantic::external()?;println!("Используется внешний приватный Unix-сокет.");},
+                _=>{semantic::configure(&args[1..],&Config::load()?)?;println!("Смысловой поиск настроен; нужен запущенный владельцем приватный Unix-сокет.");}
+            } Ok(())
+        }
+        Some("индекс") => { let c=Config::load()?; let p=PathBuf::from(arg(1).context("какую открытую папку индексировать?")?); let n=search_index::register(&p,&c)?; println!("Частный индекс: {} · {} байт",p.display(),n); Ok(()) }
         Some("папки") => { for f in Config::load()?.folders { println!("{}  {}", f.name, f.path.display()) } Ok(()) }
         Some("телефоны") => { for d in Devices::load().list { println!("{}  {}", d.name, &d.fingerprint[..16]) } Ok(()) }
         Some("забыть") => {
@@ -115,6 +129,15 @@ async fn serve() -> Result<()> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port))).await
         .with_context(|| format!("порт {} занят", cfg.port))?;
     let router = api::router(app.clone());
+    // One background worker; never wait for updatedb in a search request.
+    tokio::spawn(async {
+        loop {
+            let _ = tokio::task::spawn_blocking(|| {
+                if let Ok(cfg)=Config::load(){search_index::refresh_due(&cfg)}
+            }).await;
+            tokio::time::sleep(search_index::REFRESH).await;
+        }
+    });
     reverse::start(app.clone()).await?;
     println!("Полка работает: порт {}, папок {}", cfg.port, cfg.folders.len());
 
@@ -126,6 +149,8 @@ async fn serve() -> Result<()> {
 
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut semantic_idle=tokio::time::interval(Duration::from_secs(5));
+    semantic_idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let (tcp, _) = tokio::select! {
             c = listener.accept() => match c { Ok(c) => c, Err(e) => { eprintln!("приём: {e}"); tokio::time::sleep(Duration::from_millis(200)).await; continue } },
@@ -137,8 +162,9 @@ async fn serve() -> Result<()> {
                 *app.devices.write().unwrap() = Devices::load();
                 continue
             }
-            _ = term.recv() => { let _ = mdns.shutdown(); return Ok(()) }
-            _ = tokio::signal::ctrl_c() => { let _ = mdns.shutdown(); return Ok(()) }
+            _ = semantic_idle.tick() => { let shelf=app.shelf.read().unwrap().clone();semantic::reap_idle(&shelf); continue }
+            _ = term.recv() => { semantic::stop_runtime();let _ = mdns.shutdown(); return Ok(()) }
+            _ = tokio::signal::ctrl_c() => { semantic::stop_runtime();let _ = mdns.shutdown(); return Ok(()) }
         };
         let (acceptor, router) = (acceptor.clone(), router.clone());
         tokio::spawn(async move {

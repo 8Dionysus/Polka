@@ -148,8 +148,8 @@ impl Shelf {
         Ok(Listing { entries, free: v.f_bavail * v.f_frsize })
     }
 
-    /// Поиск по именам. Готовый указатель системы (plocate) отвечает за миг, но обновляется раз в сутки,
-    /// поэтому рядом идёт короткий живой обход: он ловит то, что появилось сегодня.
+    /// Лексический поиск по именам и путям: частный индекс, доступный системный
+    /// указатель и короткий живой обход для новых объектов.
     pub fn find(&self, addr: &str, query: &str) -> Res<Listing> {
         let whole = self.roots.iter().find(|r| r.path == Path::new("/"));
         if addr.is_empty() && whole.is_none() {
@@ -170,13 +170,29 @@ impl Shelf {
         }
         let spot = match (addr, whole) { ("", Some(r)) => Spot { root: r, rel: PathBuf::new() }, _ => self.at(addr)? };
         spot.dir()?;
+        if query.len()>1024{return Err(Fail::BadName)}
         let words: Vec<String> = fold(query).split_whitespace().map(str::to_owned).collect();
+        if words.len()>32{return Err(Fail::BadName)}
         if words.is_empty() { return Ok(Listing::default()) }
         let base = spot.real();
+        // Pin the configured share once. A stale/dangling index hit may
+        // never turn into a path that escapes through a symbolic component.
+        let root=rfs::openat2(rfs::CWD,&spot.root.path,OFlags::PATH|OFlags::DIRECTORY|OFlags::CLOEXEC,Mode::empty(),ResolveFlags::NO_SYMLINKS|ResolveFlags::NO_MAGICLINKS)?;
+        let fence=if spot.root.path==Path::new("/"){ResolveFlags::IN_ROOT}else{ResolveFlags::BENEATH};
         // Порядок мест — как на ноутбуке: находка в «Документах» выше такой же в служебной папке.
         let order: Vec<PathBuf> = places::list(self).into_iter().filter(|p| p.role != crate::proto::Role::Disk as i32).map(|p| p.path.into()).collect();
         let (live, index) = std::thread::scope(|s| {
-            let index = s.spawn(|| indexed(&base, &words));
+            let index = s.spawn(|| {
+                let databases=crate::search_index::databases(&base,&self.roots);
+                std::thread::scope(|t|{
+                    let system=t.spawn(|| indexed(&base,&words,None));
+                    let mut own=if databases.is_empty(){vec![]}else{
+                        let names=databases.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>().join(":");
+                        indexed(&base,&words,Some(&names))
+                    };
+                    own.extend(system.join().unwrap_or_default());own
+                })
+            });
             // Обход ограничен временем и явно открытым корнем. Подключённые диски и
             // вложенные подтома получают собственные точки старта: same_file_system
             // иначе не переходит границу st_dev, в том числе внутри одного Btrfs SSD.
@@ -193,8 +209,12 @@ impl Shelf {
         let mut hits: Vec<_> = live.into_iter().chain(index).filter(|p| seen.insert(p.clone())).filter_map(|p| {
             let name = p.file_name()?.to_str()?.to_owned();
             if name.starts_with(TEMP) || p.starts_with(state_dir()) { return None }
-            let address = format!("{}/{}", spot.root.id, p.strip_prefix(&spot.root.path).ok()?.to_str()?);
-            let fd = self.at(&address).ok()?.open(OFlags::PATH | OFlags::NOFOLLOW).ok()?;
+            if !path_matches(&p,&base,&words){return None}
+            let target=p.strip_prefix(&spot.root.path).ok()?;
+            if target.components().any(|c|c.as_os_str().as_bytes().starts_with(TEMP.as_bytes())){return None}
+            // Validate all intermediate components and the currently existing
+            // object with the same kernel fence used for authorized access.
+            let fd=rfs::openat2(&root,target,OFlags::PATH|OFlags::CLOEXEC,Mode::empty(),fence|ResolveFlags::NO_SYMLINKS|ResolveFlags::NO_MAGICLINKS).ok()?;
             let m = fs::metadata(fd_path(&fd)).ok()?;
             if !m.is_dir() && !m.is_file() { return None }
             let up = p.parent()?;
@@ -296,9 +316,11 @@ fn open_dir(p: &Path) -> Res<OwnedFd> { Ok(rfs::open(p, OFlags::RDONLY | OFlags:
 
 fn fold(s: &str) -> String { s.to_lowercase().replace('ё', "е") }
 
-fn indexed(base: &Path, words: &[String]) -> Vec<PathBuf> {
-    let mut c = std::process::Command::new("plocate");
-    c.args(["-i", "-0", "-l", "6000", "--"]);
+fn indexed(base: &Path, words: &[String], databases: Option<&str>) -> Vec<PathBuf> {
+    let mut c = std::process::Command::new("timeout");
+    c.args(["--kill-after=1s","0.8s","plocate","-i","-0","-l","6000"]);
+    if let Some(db)=databases{c.args(["-d",db]);}
+    c.arg("--");
     // Ограничим индекс выбранной папкой до ограничения числа ответов.
     if base != Path::new("/") {
         let mut scope = String::new();
@@ -313,7 +335,8 @@ fn indexed(base: &Path, words: &[String]) -> Vec<PathBuf> {
         p.push('*');
         c.arg(p);
     }
-    let Ok(out) = c.stderr(std::process::Stdio::null()).output() else { return vec![] };
+    let Ok(out) = c.env("LC_ALL","C.UTF-8").stderr(std::process::Stdio::null()).output() else { return vec![] };
+    if !out.status.success(){return vec![]}
     out.stdout.split(|b| *b == 0).filter_map(|p| std::str::from_utf8(p).ok()).map(PathBuf::from)
         .filter(|p| path_matches(p, base, words)).collect()
 }

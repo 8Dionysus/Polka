@@ -81,6 +81,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/find", get(find))
         .route("/v1/scan", get(scan))
         .route("/v1/inspect", get(inspect))
+        .route("/v1/semantic-find", get(semantic_find))
         .route("/v1/thumb", get(thumb))
         .route("/v1/file", get(read).put(write))
         .route("/v1/op", post(op))
@@ -93,7 +94,7 @@ pub fn router(app: Arc<App>) -> Router {
 
 async fn known(State(app): S, Extension(peer): Extension<Peer>, req: Request, next: Next) -> Response {
     if app.devices.read().unwrap().knows(&peer.0) {
-        let op = match req.uri().path() { "/v1/roots"=>Some("roots"), "/v1/list"=>Some("list"), "/v1/find"=>Some("find"), "/v1/thumb"=>Some("thumb"), _=>None };
+        let op = match req.uri().path() { "/v1/roots"=>Some("roots"), "/v1/list"=>Some("list"), "/v1/find"=>Some("find"), "/v1/semantic-find"=>Some("semantic-find"), "/v1/thumb"=>Some("thumb"), _=>None };
         let start=std::time::Instant::now();let r=next.run(req).await;
         if let Some(op)=op.filter(|_|r.status().is_success() || r.status()==StatusCode::NOT_FOUND){app.metrics.observe(op,start.elapsed());}
         return r
@@ -184,6 +185,18 @@ async fn scan(State(app): S, Extension(peer): Extension<Peer>, Query(a): Query<A
 async fn find(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
     let s = app.shelf();
     Ok(proto(&disk(move || s.find(&a.p, &a.q)).await?))
+}
+
+async fn semantic_find(State(app): S, Query(a): Query<At>) -> Response {
+    let s=app.shelf();
+    let previous=app.clone();
+    let response=disk(move || {
+        let result=crate::semantic::find(&s,&a.p,&a.q);
+        // If authorized shares were reloaded mid-query, discard the result.
+        if !Arc::ptr_eq(&s,&previous.shelf()){return crate::proto::SemanticListing{status:"outside_scope".into(),message:"Общие папки изменились. Повторите поиск.".into(),..Default::default()}}
+        result
+    }).await;
+    proto(&response)
 }
 
 async fn provenance(State(app): S, Query(a): Query<At>) -> Result<Response, Fail> {
