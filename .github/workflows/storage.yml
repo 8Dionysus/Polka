@@ -46,22 +46,31 @@ jobs:
           gradle-version: '9.9.4'
       - name: Grant the disposable runner access to KVM
         run: sudo chown "$(id -un)" /dev/kvm
-      - name: Prepare Android 35 system image
+      - name: Build and verify Android 35 with a temporary paired host
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-          command -v sdkmanager && command -v avdmanager
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          sdkmanager 'emulator' 'platform-tools' 'system-images;android-35;google_apis;x86_64'
-          echo no | avdmanager create avd -n polka -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
-      - run: |
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           cargo build --locked --manifest-path ноутбук/Cargo.toml &
           host=$!
-          gradle -p телефон -Pabi=x86_64 assembleDebug
+          gradle -p телефон -Pabi=x86_64 assembleDebug &
+          client=$!
+          sdkmanager 'emulator' 'platform-tools' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd -n polka -p "$ANDROID_AVD_HOME/polka.avd" -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
+          test -s "$ANDROID_AVD_HOME/polka.avd/config.ini"
+          printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$ANDROID_AVD_HOME/polka.avd" > "$ANDROID_AVD_HOME/polka.ini"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          "$emulator" -list-avds | grep -x polka
           wait "$host"
-      - name: Verify Android storage UI against a live paired host
-        run: |
-          "$ANDROID_HOME/emulator/emulator" -avd polka -port 5554 -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
-          trap 'adb -s emulator-5554 emu kill || true' EXIT
-          timeout 240 bash -c 'until adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 2; done' || { tail -40 "$RUNNER_TEMP/emulator.log"; exit 1; }
-          adb shell input keyevent 82
+          wait "$client"
+          "$emulator" -avd polka -port 5554 -no-snapshot -no-window -no-audio -no-boot-anim -gpu software >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..120}; do
+            if ! kill -0 "$pid"; then tail -50 "$RUNNER_TEMP/emulator.log"; exit 1; fi
+            if adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then break; fi
+            sleep 2
+          done
+          adb -s emulator-5554 shell input keyevent 82
           python3 tests/storage_android.py ноутбук/target/debug/polka "$(find телефон/build/outputs/apk/debug -name '*.apk' -print -quit)"
