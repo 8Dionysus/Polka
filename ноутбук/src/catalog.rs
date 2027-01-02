@@ -49,6 +49,26 @@ fn digest(file: &mut File, expected: &str, stop: &impl Fn() -> bool) -> Res<Stri
     Ok(hex(h.finish().as_ref()))
 }
 
+fn attributes(f: &File) -> Vec<String> {
+    let mut buf = vec![0u8; 65536];
+    let Ok(n) = rustix::fs::flistxattr(f, &mut buf[..]) else { return vec![] };
+    buf[..n].split(|b| *b == 0).filter_map(|b| std::str::from_utf8(b).ok())
+        .filter(|s| s.starts_with("user.")).map(String::from).collect()
+}
+
+fn media(f: &File) -> Option<Value> {
+    use std::process::{Command, Stdio};
+    // Only pass the already opened file. Do not follow playlists or external references.
+    let out = Command::new("timeout").args(["-k","1","8","ffprobe","-v","error",
+        "-protocol_whitelist","file","-format_whitelist",
+        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,ogg,avi,mp3,flac,wav,aac,mpegts",
+        "-show_entries","format=duration,bit_rate:stream=codec_name,codec_type,width,height,sample_rate,channels",
+        "-of","json","/proc/self/fd/0"]).stdin(Stdio::from(f.try_clone().ok()?))
+        .stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() || out.stdout.len()>65536 { return None }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
 pub fn inspect(s: &Shelf, path: &str, hash: bool) -> Res<Value> {
     let fd = s.at(path)?.open(OFlags::PATH | OFlags::NOFOLLOW)?;
     let m = fs::metadata(fd_path(&fd))?;
@@ -64,7 +84,13 @@ pub fn inspect(s: &Shelf, path: &str, hash: bool) -> Res<Value> {
     let mut f = regular(s, path, &v)?;
     if hash {
         info["sha256"] = json!(digest(&mut f, &v, &|| false)?);
-    } else if Kind::of(path) == Kind::Image && m.len() < 64 * 1024 * 1024 {
+    } else {
+        info["xattrs"] = json!(attributes(&f));
+        if matches!(Kind::of(path),Kind::Video | Kind::Audio) {
+            info["media"] = media(&f).unwrap_or(Value::Null);
+        }
+    }
+    if !hash && Kind::of(path) == Kind::Image && m.len() < 64 * 1024 * 1024 {
         if let Ok(reader) = image::ImageReader::new(BufReader::new(&mut f)).with_guessed_format()
             && let Ok((w,h)) = reader.into_dimensions() {
             info["pixels"] = json!(format!("{w} × {h}"));
@@ -76,7 +102,7 @@ pub fn inspect(s: &Shelf, path: &str, hash: bool) -> Res<Value> {
                 info[key.as_str()] = json!(field.display_value().with_unit(&exif).to_string().chars().take(256).collect::<String>());
             }
         }
-    } else if matches!(Kind::of(path), Kind::Text | Kind::Web) {
+    } else if !hash && matches!(Kind::of(path), Kind::Text | Kind::Web) {
         let mut sample = Vec::new();
         f.take(65536).read_to_end(&mut sample)?;
         info["encoding"] = json!(if std::str::from_utf8(&sample).is_ok() {"UTF-8 (начало)"} else {"не определена"});
@@ -94,6 +120,7 @@ fn matches(term: &str, path: &str, kind: Kind, m: &Metadata) -> bool {
         Some(("min", x)) => x.parse::<u64>().is_ok_and(|n| m.len() >= n),
         Some(("max", x)) => x.parse::<u64>().is_ok_and(|n| m.len() <= n),
         Some(("after", x)) => x.parse::<i64>().is_ok_and(|n| mtime_ms(m) >= n),
+        Some(("unused", x)) => x.parse::<i64>().is_ok_and(|n| m.is_file() && m.atime() < n),
         Some(("before", x)) => x.parse::<i64>().is_ok_and(|n| mtime_ms(m) < n),
         Some(("uid", x)) => x.parse::<u32>() == Ok(m.uid()),
         Some(("id", x)) => identity(m) == x,
@@ -128,6 +155,7 @@ pub fn scan(s: &Shelf, root: &str, query: &str, audit: bool, stop: impl Fn() -> 
     let mut types = HashMap::<String,u64>::new();
     let (mut count, mut skipped, mut hits, mut bytes) = (0u64, 0u64, 0u64, 0u64);
     let mut last = Instant::now();
+    let mut examples = Vec::new();
     while let Some(parent) = todo.pop() {
         if stop() { return }
         let Ok(fd) = s.at(&parent).and_then(|p| p.dir()) else { skipped += 1; continue };
@@ -171,7 +199,7 @@ pub fn scan(s: &Shelf, root: &str, query: &str, audit: bool, stop: impl Fn() -> 
     }
     let (mut extra, mut unique, mut groups) = (0u64,0u64,0u64);
     for (size, files) in sizes {
-        if files.len()==1 { unique+=1; continue }
+        if files.len()==1 { unique+=1; if examples.len()<30 { examples.push(files[0].0.clone()); } continue }
         let mut by_hash = HashMap::<String,Vec<String>>::new();
         for (path,v) in files {
             if stop() { return }
@@ -181,14 +209,14 @@ pub fn scan(s: &Shelf, root: &str, query: &str, audit: bool, stop: impl Fn() -> 
             }
         }
         for paths in by_hash.into_values() {
-            if paths.len()==1 { unique+=1; continue }
+            if paths.len()==1 { unique+=1; if examples.len()<30 { examples.push(paths[0].clone()); } continue }
             groups+=1;
             extra=extra.saturating_add(size.saturating_mul((paths.len()-1) as u64));
-            if !emit(json!({"copies":paths,"size":size})) { return }
+            if !emit(json!({"copies":paths.iter().take(30).collect::<Vec<_>>(),"copies_total":paths.len(),"size":size})) { return }
         }
     }
     emit(json!({"end":true, "visited":count,"skipped":skipped,"hits":hits,
-        "types":types,"bytes":bytes,"extra":extra,"unique":unique,"groups":groups}));
+        "examples":examples,"types":types,"bytes":bytes,"extra":extra,"unique":unique,"groups":groups}));
 }
 
 #[cfg(test)]

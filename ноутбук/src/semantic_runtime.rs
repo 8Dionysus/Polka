@@ -127,7 +127,9 @@ pub(super) fn stop(){
   let t=tempfile::tempdir().unwrap();let model=t.path().join("fixture.gguf");fs::write(&model,b"abc").unwrap();
   let model_file=model_file(&model).unwrap();let (hash,model_stamp)=hash_model(&model_file).unwrap();
   assert_eq!(hash,"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  let runtime=PathBuf::from("/usr/bin/sleep");let runtime_stamp=Stamp::of(&binary(&runtime).unwrap().metadata().unwrap());
+  let runtime=t.path().join("sleep");
+  fs::copy("/usr/bin/sleep",&runtime).unwrap();
+  let runtime_stamp=Stamp::of(&binary(&runtime).unwrap().metadata().unwrap());
   let setup=Lazy{runtime:runtime.clone(),model,runtime_stamp,model_stamp,model_id:hash};
   // Ordinary disposable process only, never the real model/runtime. Drop
   // must terminate/wait for our own handle and remove its private namespace.

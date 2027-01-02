@@ -184,13 +184,13 @@ object Link {
     suspend fun list(addr: String): Listing = get(url("list", "p" to addr))
     suspend fun find(addr: String, q: String): Listing = get(url("find", "p" to addr, "q" to q))
     suspend fun semanticFind(addr: String, q: String): SemanticListing = get(url("semantic-find", "p" to addr, "q" to q))
-    suspend fun op(op: String, addr: String, to: String = ""): String {
-        val r = ask(quick, Request.Builder().url(url("op", "op" to op, "p" to addr, "to" to to)).post(ByteArray(0).toRequestBody()).build())
+    suspend fun op(op: String, addr: String, to: String = "", expected: String? = null): String {
+        val r = ask(quick, Request.Builder().url(url("op", "op" to op, "p" to addr, "to" to to).newBuilder().apply { expected?.let { addQueryParameter("expected",it) } }.build()).post(ByteArray(0).toRequestBody()).build())
         return withContext(Dispatchers.IO) { r.use { it.body.string() } }
     }
     /** Долгое дело на ноутбуке: по пути сообщает, сколько сделано, в конце отдаёт итог. */
-    suspend fun haul(op: String, addr: String, to: String, step: (Long, Long) -> Unit): String {
-        val r = ask(quick, Request.Builder().url(url("haul", "op" to op, "p" to addr, "to" to to)).post(ByteArray(0).toRequestBody()).build())
+    suspend fun haul(op: String, addr: String, to: String, expected: String? = null, step: (Long, Long) -> Unit): String {
+        val r = ask(quick, Request.Builder().url(url("haul", "op" to op, "p" to addr, "to" to to).newBuilder().apply { expected?.let { addQueryParameter("expected",it) } }.build()).post(ByteArray(0).toRequestBody()).build())
         return withContext(Dispatchers.IO) { r.use {
             val src = it.body.source()
             while (true) {

@@ -266,6 +266,20 @@ private fun Folder(b: Browser, s: Shelf, open: (Item, List<Item>, Float) -> Unit
             contentPadding = PaddingValues(start = if (tiles) Edge else 0.dp, end = if (tiles) Edge else 0.dp, bottom = 190.dp),
             horizontalArrangement = Arrangement.spacedBy(if (tiles) 8.dp else 0.dp)) {
             item("head", { GridItemSpan(maxLineSpan) }, "head") { Head(s, items?.map { it.e }, found != null, if (tiles) 0.dp else Edge) }
+            if (found != null && b.phoneStatus.isNotEmpty()) {
+                item("phone-status",{GridItemSpan(maxLineSpan)}) {
+                    Text(b.phoneStatus,Modifier.padding(horizontal=Edge,vertical=8.dp),color=t.accent)
+                }
+                items(b.phoneHits, contentType={ "phone" }) { hit ->
+                    val context=LocalContext.current
+                    Column(Modifier.fillMaxWidth().clickable {
+                        runCatching { hit.open(context) }.onFailure { b.tell("Файл телефона недоступен") }
+                    }.padding(horizontal=Edge,vertical=8.dp)) {
+                        Text(hit.name,maxLines=2,overflow=TextOverflow.Ellipsis)
+                        Text(hit.path,color=t.soft,fontSize=13.sp,maxLines=1,overflow=TextOverflow.StartEllipsis)
+                    }
+                }
+            }
             if (found != null && !b.query.isNullOrBlank()) {
                 val semantic = b.semantic
                 item("semantic-control", { GridItemSpan(maxLineSpan) }) {

@@ -30,13 +30,13 @@ with tempfile.TemporaryDirectory(prefix="polka-storage-") as tmp:
                 with socket.create_connection(("127.0.0.1",port),timeout=.2):return proc
             except OSError:time.sleep(.1)
         proc.terminate();raise RuntimeError("host timed out")
-    def req(endpoint, tag="client", data=None, headers=None, **params):
+    def req(endpoint, tag="client", data=None, headers=None, method=None, **params):
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);ctx.check_hostname=False
         ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert((state/"server.crt").read_bytes()))
         ctx.load_cert_chain(p/f"{tag}.pem",p/f"{tag}.key")
         c=http.client.HTTPSConnection("127.0.0.1",port,context=ctx,timeout=10)
         try:
-            c.request("GET" if data is None else "PUT", "/v1/"+endpoint+"?"+urllib.parse.urlencode(params),data,headers or {})
+            c.request(method or ("GET" if data is None else "PUT"), "/v1/"+endpoint+"?"+urllib.parse.urlencode(params),data,headers or {})
             r=c.getresponse()
             return r.status,r.read(),r.getheader("ETag")
         finally:
@@ -75,6 +75,14 @@ with tempfile.TemporaryDirectory(prefix="polka-storage-") as tmp:
         assert req("file",data=body,**params)[0]==200
         assert (second/"test.html").read_bytes()==body
         assert not list(second.glob(".polka-*"))
+        stale=json.loads(req("inspect",p=address)[1])["version"]
+        file.write_bytes(b"edited since copy")
+        op=dict(method="POST",op="rename",p=address,to="moved.html")
+        assert req("op",expected=stale,**op)[0]!=200
+        assert file.exists()
+        fresh=json.loads(req("inspect",p=address)[1])["version"]
+        assert req("op",expected=fresh,**op)[0]==200
+        assert (share/"moved.html").read_bytes()==b"edited since copy"
         print("PASS storage mTLS, scope, search, duplicates, digest, resume, upload integrity")
     finally:
         proc.terminate()

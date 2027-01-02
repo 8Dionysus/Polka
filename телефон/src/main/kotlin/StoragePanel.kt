@@ -28,6 +28,11 @@ fun StoragePanel(b: Browser, initial: String) {
     var q by remember { mutableStateOf(b.query.orEmpty()) }
     var tag by remember { mutableStateOf("Избранное") }
     var message by remember { mutableStateOf("") }
+    val choose = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri!=null) runCatching { b.phoneRoot(uri,true) }.onFailure { message=it.message.orEmpty() }
+    }
     var revision by remember { mutableIntStateOf(0) }
     var running by remember { mutableStateOf<Job?>(null) }
     val busy = running?.isActive == true
@@ -45,9 +50,12 @@ fun StoragePanel(b: Browser, initial: String) {
         }
     }
     fun search(where: String, query: String) {
+        val normalized = try { parseSearch(query) } catch (_: java.time.DateTimeException) {
+            message="Проверьте дату"; return
+        }
         b.chosen.clear()
         b.panel = null
-        b.thorough(where,query.ifBlank { "*" })
+        b.thorough(where,normalized.ifBlank { "*" })
     }
     fun close() { b.panel = null }
     Dialog(onDismissRequest = { close() }) {
@@ -75,6 +83,17 @@ fun StoragePanel(b: Browser, initial: String) {
                                 Row {
                                     Button(onClick={ search(root,q) }) { Text("Полный поиск") }
                                     TextButton(onClick={ lib.saveQuery(root,q); revision++ },enabled=q.isNotBlank()) { Text("Сохранить") }
+                                }
+                                Text("Даты · after:2026-12-01 before:2027-01-01")
+                                if (root.isEmpty()) {
+                                    Text("Поиск на телефоне идёт локально. Выбранные здесь папки доступны Полке до удаления из списка.")
+                                    OutlinedButton(onClick={ choose.launch(null) }) { Text("Добавить папку телефона") }
+                                    b.phoneRoots.forEach { raw ->
+                                        val uri = android.net.Uri.parse(raw)
+                                        TextButton(onClick={ b.phoneRoot(uri,false) }) {
+                                            Text("Убрать · "+android.provider.DocumentsContract.getTreeDocumentId(uri))
+                                        }
+                                    }
                                 }
                                 Text("Сохранённые запросы")
                                 val queries = remember(revision) { lib.rows("queries") }
@@ -158,10 +177,15 @@ fun StoragePanel(b: Browser, initial: String) {
                                                 summary = "Всего · "+size(row.getLong("bytes"))+"\n"+breakdown+
                                                     "\nГрупп дублей · "+row.getLong("groups")+"\nПовторяющихся байт · "+size(row.getLong("extra"))+
                                                     "\nБез найденной пары · "+row.getLong("unique")+"\nПропущено · "+row.getLong("skipped")
+                                                val unique = row.optJSONArray("examples")
+                                                if (unique!=null && unique.length()>0) {
+                                                    summary+="\n\nПримеры без найденной пары"
+                                                    for (i in 0 until unique.length()) summary+="\n"+unique.getString(i)
+                                                }
                                             }
                                             row.has("copies") -> if (examples.length < 12000) {
                                                 val paths = row.getJSONArray("copies")
-                                                examples.append("\n\n"+size(row.getLong("size"))+" × "+paths.length())
+                                                examples.append("\n\n"+size(row.getLong("size"))+" × "+row.optInt("copies_total",paths.length()))
                                                 for (i in 0 until minOf(10,paths.length())) examples.append("\n"+paths.getString(i))
                                             }
                                             else -> message = "Просмотрено · "+row.getLong("visited")
@@ -170,6 +194,7 @@ fun StoragePanel(b: Browser, initial: String) {
                                     summary+examples.toString()
                                 } }, enabled=!busy) { Text("Найти дубли") }
                                 TextButton(onClick={ search(root,"after:"+(System.currentTimeMillis()-604800000L)) }) { Text("Изменены за неделю") }
+                                TextButton(onClick={ search(root,"unused:"+(System.currentTimeMillis()/1000-90L*86400)) }) { Text("Доступ старше 90 дней по atime") }
                                 TextButton(onClick={ search(root,"min:1000000000") }) { Text("От 1 ГБ") }
                             }
                             "queue" -> {

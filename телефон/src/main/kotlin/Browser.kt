@@ -64,6 +64,30 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var panel by mutableStateOf<String?>(null)
     var status by mutableStateOf("")
     private var owner = Link.laptopId
+    var phoneRoots by mutableStateOf(prefs.getStringSet("phoneRoots",emptySet()).orEmpty().toSet())
+        private set
+    var phoneHits by mutableStateOf<List<PhoneHit>>(emptyList())
+        private set
+    var phoneStatus by mutableStateOf("")
+        private set
+    private var phoneJob: Job? = null
+    fun phoneRoot(uri: Uri, add: Boolean) {
+        val resolver = getApplication<Application>().contentResolver
+        val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+        if (add) {
+            require(uri.authority!=AUTHORITY) { "Выберите локальную папку телефона" }
+            resolver.takePersistableUriPermission(uri,flags)
+            phoneRoots = phoneRoots + uri.toString()
+        } else {
+            phoneRoots = phoneRoots - uri.toString()
+            runCatching { resolver.releasePersistableUriPermission(uri,flags) }
+            resetPhone()
+        }
+        prefs.edit { putStringSet("phoneRoots",phoneRoots) }
+    }
+    private fun resetPhone() {
+        phoneJob?.cancel(); phoneHits=emptyList(); phoneStatus=""
+    }
     private var semanticJob: Job? = null
     var semantic by mutableStateOf<SemanticListing?>(null); private set
     var semanticLoading by mutableStateOf(false); private set
@@ -154,9 +178,9 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun toggleTiles(s: Shelf) { val v = !tiles(s); tiled[s.addr] = v; prefs.edit { putBoolean("g:${s.addr}", v) } }
 
     fun startSearch() { clearSemantic(); status = ""; query = ""; hits = null }
-    fun closeSearch() { searchJob?.cancel(); clearSemantic(); query = null; hits = null; status = "" }
+    fun closeSearch() { resetPhone(); searchJob?.cancel(); clearSemantic(); query = null; hits = null; status = "" }
     fun search(q: String) {
-        query = q; searchJob?.cancel(); clearSemantic(); status = ""; hits = null
+        resetPhone(); query = q; searchJob?.cancel(); clearSemantic(); status = ""; hits = null
         if (q.isBlank()) { hits = null; return }
         val root = here?.addr ?: ""
         searchJob = viewModelScope.launch {
@@ -170,6 +194,17 @@ class Browser(app: Application) : AndroidViewModel(app) {
         query = q
         hits = emptyList()
         status = "Идёт обход…"
+        if (root.isEmpty() && phoneRoots.isNotEmpty()) {
+            phoneStatus = "Поиск на телефоне…"
+            phoneJob = viewModelScope.launch {
+                try {
+                    phoneSearch(getApplication<Application>(),phoneRoots,q).collect { (found,label) ->
+                        phoneHits=found; phoneStatus=label
+                    }
+                } catch (e: CancellationException) { throw e }
+                  catch (e: Exception) { phoneStatus="Телефон · ${e.message}" }
+            }
+        }
         searchJob = viewModelScope.launch {
             val results = linkedMapOf<String, Entry>()
             var last = 0L

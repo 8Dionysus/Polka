@@ -167,6 +167,7 @@ async fn scan(State(app): S, Extension(peer): Extension<Peer>, Query(a): Query<A
     let permit = READERS.acquire().await.map_err(|_|Fail::Denied)?;
     let shelf = app.shelf();
     if !a.p.is_empty() { shelf.at(&a.p)?; }
+    if a.q.len()>1024 || a.q.split_whitespace().count()>32 { return Err(Fail::BadName) }
     let (out, rx) = mpsc::channel::<std::io::Result<Bytes>>(32);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -356,16 +357,27 @@ pub fn rand() -> u64 {
 }
 
 #[derive(Deserialize)]
-struct Op { op: String, p: String, #[serde(default)] to: String }
+struct Op { op: String, p: String, #[serde(default)] to: String, expected: Option<String> }
+
+impl Op {
+    fn check(&self, shelf: &Shelf) -> Result<(),Fail> {
+        if let Some(v) = &self.expected {
+            let fd = shelf.at(&self.p)?.open(OFlags::PATH | OFlags::NOFOLLOW)?;
+            let m = fs::metadata(fd_path(&fd))?;
+            if crate::catalog::version(&m) != *v { return Err(Fail::Io("Объект изменился".into())) }
+        }
+        Ok(())
+    }
+}
 
 /// Ответ — новое имя (или место в корзине): телефону оно нужно, чтобы отменить сделанное.
 async fn op(State(app): S, Query(o): Query<Op>) -> Result<String, Fail> {
     let s = app.shelf();
-    disk(move || match o.op.as_str() {
+    disk(move || { o.check(&s)?; match o.op.as_str() {
         "mkdir" => s.mkdir(&o.p, &o.to),
         "rename" => s.rename(&o.p, &o.to),
         _ => Err(Fail::NotFound),
-    }).await
+    }}).await
 }
 
 /// Дело, которое может быть долгим. Ответ — строки: «p сделано всего», последняя «ok имя» или «no причина».
@@ -375,13 +387,13 @@ async fn haul(State(app): S, Query(o): Query<Op>) -> Response {
     let go = Arc::new(Progress::default());
     let (out, rx) = mpsc::channel::<std::io::Result<Bytes>>(4);
     let g = go.clone();
-    let mut job = tokio::task::spawn_blocking(move || match o.op.as_str() {
+    let mut job = tokio::task::spawn_blocking(move || { o.check(&s)?; match o.op.as_str() {
         "move" => s.relocate(&o.p, &o.to, &g),
         "copy" => s.duplicate(&o.p, &o.to, &g),
         "trash" => s.trash(&o.p, &g),
         "restore" => s.restore(&o.p, &o.to, &g),
         _ => Err(Fail::NotFound),
-    });
+    }});
     // Обычный случай, один диск: отвечаем сразу и обычным кодом ошибки.
     if let Ok(r) = tokio::time::timeout(Duration::from_millis(400), &mut job).await {
         return match r { Ok(Ok(n)) => format!("ok {n}\n").into_response(), Ok(Err(e)) => e.into_response(), Err(e) => Fail::Io(e.to_string()).into_response() }

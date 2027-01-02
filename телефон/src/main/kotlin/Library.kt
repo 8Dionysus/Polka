@@ -92,19 +92,22 @@ internal class Library(private val c: Context, private val owner: String = Link.
         val src = event.getString("src")
         val path = event.getString("result")
         val op = event.getString("op")
+        val token = event.optString("version")
         if (op != "trash") {
-            val token = event.optString("version")
-            if (token.isEmpty() || details(path).getString("version") != token)
+            val current = details(path)
+            if (op=="copy" && current.getString("mime")=="inode/directory")
+                throw IOException("Проверьте содержимое папки перед удалением копии")
+            if (token.isEmpty() || current.getString("version") != token)
                 throw IOException("Объект изменён или недоступен. Отмена остановлена")
         }
         val parent = src.substringBeforeLast('/')
         val name = src.substringAfterLast('/')
         val actual = when (op) {
             "trash" -> "$parent/" + Link.haul("restore",src,path) { _,_ -> }
-            "rename" -> "$parent/" + Link.op("rename",path,name)
-            "move" -> "$parent/" + Link.haul("move",path,parent) { _,_ -> }
+            "rename" -> "$parent/" + Link.op("rename",path,name,token)
+            "move" -> "$parent/" + Link.haul("move",path,parent,token) { _,_ -> }
             "copy" -> {
-                val slot = Link.haul("trash",path,"") { _,_ -> }
+                val slot = Link.haul("trash",path,"",token) { _,_ -> }
                 record("trash",path,slot)
                 ""
             }
